@@ -266,7 +266,7 @@ def claim_override_poc(k, ns, a):
     apply_error = r.stderr.strip()[:300]
     pod = {}
     sandbox_name = ""
-    for _ in range(120):
+    for _ in range(int(os.environ.get("CANARY_CLAIM_WAIT", "120"))):
         c = json.loads(k("-n", ns, "get", "sandboxclaim", "canary-claim", "-o", "json", check=False).stdout or "{}")
         sandbox_name = (c.get("status", {}).get("sandbox") or {}).get("name", "") or (c.get("status", {}).get("sandbox") or {}).get("Name", "")
         if sandbox_name:
@@ -275,6 +275,14 @@ def claim_override_poc(k, ns, a):
                 pod = json.loads(got.stdout)
                 break
         time.sleep(1)
+    claim_status = (json.loads(k("-n", ns, "get", "sandboxclaim", "canary-claim", "-o", "json", check=False).stdout
+                               or "{}").get("status"))
+    pods_now = [(p_["metadata"]["name"], p_["status"].get("phase"))
+                for p_ in json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"]]
+    if not pod:  # no bound sandbox name: take the claim's Pod by its per-claim label, if any
+        for p_ in json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"]:
+            if p_["metadata"].get("labels", {}).get("canary/per-claim") == "yes":
+                pod = p_
     c0 = (pod.get("spec", {}).get("containers") or [{}])[0]
     env = {e["name"]: e.get("value") for e in c0.get("env", [])}
     found = {"image": c0.get("image"), "memory": c0.get("resources", {}).get("requests", {}).get("memory"),
@@ -285,7 +293,8 @@ def claim_override_poc(k, ns, a):
                    "env": found["env.FROM"] == wanted["env"], "labels": found["label"] == "yes"}
     return {"controller": controller, "api": api, "claim_spec_fields": claim_props, "override_fields_tried": sorted(attempted),
             "claim_accepted": accepted, "apply_error": apply_error, "env_item_fields": sorted(item),
-            "image_field_on_claim": image_field, "sandbox": sandbox_name, "pod_got": found,
+            "image_field_on_claim": image_field, "sandbox": sandbox_name, "claim_status": claim_status,
+            "pods": pods_now, "pod_got": found,
             "overridable": overridable,
             "verdict": ("image and resources come only from the template: per-run specs need one template "
                         "(and pool) per spec" if not (overridable["image"] or overridable["resources"])
