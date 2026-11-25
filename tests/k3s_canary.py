@@ -289,7 +289,9 @@ def claim_override_poc(k, ns, a):
     env = {e["name"]: e.get("value") for e in c0.get("env", [])}
     found = {"image": c0.get("image"), "memory": c0.get("resources", {}).get("requests", {}).get("memory"),
              "env.FROM": env.get("FROM"), "label": pod.get("metadata", {}).get("labels", {}).get("sandbox.users.io/per-claim"),
-             "from_warm_pool": bool(pod)}
+             # adopted from the pool = the pool's Pod name; a new name = the controller created it for this claim
+             "pod_name": pod.get("metadata", {}).get("name"),
+             "pool_pods_left": [n for n, _ in pods_now if n.startswith("canary-pool-")]}
     k("-n", ns, "delete", "sandboxclaim", "canary-claim", "--wait=false", check=False)
     overridable = {"image": found["image"] == wanted["image"], "resources": found["memory"] == wanted["memory"],
                    "env": found["env.FROM"] == wanted["env"], "labels": found["label"] == "yes"}

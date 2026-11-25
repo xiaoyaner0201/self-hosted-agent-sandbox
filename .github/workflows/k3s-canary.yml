@@ -1,0 +1,37 @@
+name: k3s canary
+# Live-cluster canary of the pod driver (exec, streaming, signal, in-place resize, detached watchdog after
+# SIGKILL, admission hook) and the SandboxClaim override question. Manual only, on a trusted self-hosted
+# runner that has kubectl and an admin kubeconfig for a disposable namespace. The namespace is created,
+# used, deleted and read back; the job fails if it is still there.
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Image already present on the node (has bash, tar, find, coreutils)
+        required: true
+      runtime_class:
+        description: RuntimeClass ("" = cluster default)
+        default: gvisor
+      namespace:
+        description: Disposable namespace (must start with shas-canary)
+        default: shas-canary
+permissions:
+  contents: read
+jobs:
+  canary:
+    runs-on: [self-hosted, k3s-canary]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Canary (admin kubeconfig from the runner, never from the repository)
+        env:
+          KUBECONFIG: ${{ runner.temp }}/../kubeconfig-canary
+        run: |
+          python3 tests/k3s_canary.py --image "${{ inputs.image }}" \
+            --runtime-class "${{ inputs.runtime_class }}" --namespace "${{ inputs.namespace }}" \
+            --report "$RUNNER_TEMP/k3s-canary.json"
+      - name: Report
+        if: always()
+        run: cat "$RUNNER_TEMP/k3s-canary.json" || true
