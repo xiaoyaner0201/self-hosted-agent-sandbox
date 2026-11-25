@@ -1,4 +1,4 @@
-"""Tests for lib/agent_sandbox_core/lean_sync.py (card t_2b15fe3b): memory-lean file sync.
+"""Tests for the sync layer (now in core.py): memory-lean file sync.
 
 No cluster: a fake ``kubectl`` runs every ``exec`` locally inside a separate root directory (the
 "sandbox"), so host and sandbox are different trees with the same absolute paths, as in production.

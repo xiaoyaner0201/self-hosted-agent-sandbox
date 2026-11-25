@@ -1,6 +1,6 @@
-"""execute_code on agent_sandbox (card t_889fc66c): exec_output.py + the serialized pull-back in lean_sync.py.
+"""execute_code on agent_sandbox: exec_output.py + the serialized pull-back in the sync layer.
 
-No cluster, no Hermes. Two failures seen on every group since 11-19 02:08:
+No cluster, no Hermes. Two failures seen in production:
 1. ``kubectl exec`` appends ``command terminated with exit code N`` to stderr when the remote command fails;
    Hermes's remote kernel polls ``cat cell_res_N.json 2>/dev/null`` and read that line as the cell result
    ("Remote kernel protocol failure"). exec_output.spawn must drop exactly that trailer, nothing else.

@@ -1,8 +1,8 @@
-"""Pull-back of files whose mtime was preserved (card t_2a719aa3): lib/agent_sandbox_core/lean_sync.py.
+"""Pull-back of files whose mtime was preserved: the sync layer (now in core.py).
 
 Before: the pull-back picked changed files with ``find -newer <mark>``, so whatever the agent produced in the
 sandbox with ``cp -a``, ``tar xp``, ``rsync -a``, ``touch -r`` or ``unzip`` kept an old mtime and never came
-back to the Runtime (LAB-16: the deliverable dir came back as an empty ``changes/``). Also guards what a plain
+back to the Runtime (a deliverable dir once came back empty). Also guards what a plain
 switch to ``-cnewer`` would break: files the Runtime just pushed (push and mtime alignment both set ctime) must
 not be pulled back, a Runtime-side edit made after the push must not be overwritten, deletions still mirror,
 concurrent pull-backs / syncs still do not fail.
@@ -126,7 +126,7 @@ def make_old_tree(where, tag):
 def pulled_tree(dst, names, tag):
     return all((task / dst / n).is_file() and (task / dst / n).read_bytes() == f'{tag}:{n}\n'.encode() for n in names)
 
-# 1) cp -a: a release dir copied into the deliverable dir (LAB-16)
+# 1) cp -a: a release dir copied into the deliverable dir
 names = make_old_tree(sbx_root / 'opt/stage/rel', 'cp')
 sb.before_command(); sh(f'mkdir -p changes && cp -a {sbx_root}/opt/stage/rel changes/'); w = sb._pull_code()
 check('cp -a: every file of the copied dir pulled back', pulled_tree('changes/rel', names, 'cp'), str(w))
@@ -228,7 +228,7 @@ pushes.clear(); time.sleep(0.05); (task / 'cfg.ini').write_text('host\n'); sb.be
 time.sleep(0.02); sh(f'cp -a {sbx_root}/opt/stage/cfg.ini cfg.ini'); w = sb._pull_code()
 check('pushed then overwritten by cp -a in the same command: pulled back', (task / 'cfg.ini').read_text() == 'sandbox-old\n', str(w))
 
-# 10) concurrent pull-backs and forced syncs (cards t_889fc66c / t_a4ae3397 locking) still never fail
+# 10) concurrent pull-backs and forced syncs (locking) still never fail
 errs = []
 def puller():
     for i in range(10):

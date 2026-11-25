@@ -1,4 +1,4 @@
-"""Bounded pull-back (AI-158): lib/agent_sandbox_core/lean_sync.py.
+"""Bounded pull-back: the sync layer (now in core.py).
 
 Before: the pull-back read kubectl's whole stdout into memory (``capture_output``), opened it with ``BytesIO``,
 copied the inner ``changed.tar`` out again and ``read()`` every member: the resident Hermes peaked at about 3x
@@ -378,7 +378,7 @@ else:
             kept.chmod(0o755)
     sb._pull_code()
 
-# #2372/1: inject a failed write of the inner archive, with a valid empty tar
+# review item 1: inject a failed write of the inner archive, with a valid empty tar
 # left behind (GNU tar can also leave a partial archive after an I/O error).
 tar_shim = flags / 'tar'
 tar_shim.write_text(f'#!/bin/bash\nif [[ "$2" == */changed.tar ]]; then {shutil.which("tar")} cf "$2" -T /dev/null; exit 2; fi\nexec {shutil.which("tar")} "$@"\n')
@@ -416,7 +416,7 @@ sb._pull_code()
 flag('pack-fail', False)
 check('2372/1 tar warning exit 1 accepts the valid archive', (task / 'pack-warning.txt').read_text() == 'warning\n')
 
-# #2372/2: the second member fails during copy, not the outer transfer read.
+# review item 2: the second member fails during copy, not the outer transfer read.
 from unittest.mock import patch
 (task / 'later-a').write_text('host a')
 (task / 'later-b').write_text('host b')
@@ -446,7 +446,7 @@ sb._pull_code()
 check('2372/2 retry applies both files', (task / 'later-a').read_text() == 'sandbox-a\n'
       and (task / 'later-b').read_text() == 'sandbox-b\n')
 
-# #2372/4: stdout is already EOF; only the child exit is slow.
+# review item 4: stdout is already EOF; only the child exit is slow.
 t0 = time.monotonic()
 err = None
 with tempfile.TemporaryFile(dir=tmp) as spool, patch.object(lean_sync, 'PULL_TIMEOUT', 0.2):
@@ -457,7 +457,7 @@ with tempfile.TemporaryFile(dir=tmp) as spool, patch.object(lean_sync, 'PULL_TIM
 check('2372/4 deadline covers wait after stdout EOF', isinstance(err, lean_sync.PullBackError)
       and 'timed out' in str(err) and time.monotonic() - t0 < 1.5, repr(err))
 
-# #2372/5: 100k independent small files, not one large member. Exercise
+# review item 5: 100k independent small files, not one large member. Exercise
 # manifest and inner member limits independently (outer tar fits byte budget).
 root = tmp / 'large-tree'
 root.mkdir()
@@ -492,7 +492,7 @@ for label, overrides in [('manifest', {'PULL_MAX_MANIFEST_BYTES': 128 * 1024}),
           and label in str(err) and pk < 24 * MiB and (root / 'f000000').read_bytes() == b'old',
           f'{pk / MiB:.2f} MiB; {err!r}')
 
-# #2372/3: a full deliverable exceeds the transfer budget during forced close.
+# review item 3: a full deliverable exceeds the transfer budget during forced close.
 sb._persistent = False
 claim = sb._claim
 xlog.write_text('')
