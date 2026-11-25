@@ -112,6 +112,60 @@ def diff(a, b, path=""):
     return [] if a == b else [f"{path}: {a!r} != {b!r}"]
 
 
+def spec_from_pod(pod: dict) -> tuple:
+    """The SandboxSpec (plus name/namespace/labels/annotations) that should render ``pod`` back exactly.
+
+    Checks that a scheduler's Pod is *expressible* as a SandboxSpec, also for samples that cannot live in this
+    repository: ``python3 tests/golden_manifest.py --expressible <pod.json>...`` (exit 1 on any difference;
+    field equality, key order not compared)."""
+    spec, c = pod["spec"], pod["spec"]["containers"][0]
+    vols = {v["name"]: v for v in spec.get("volumes", [])}
+    if [m["name"] for m in c.get("volumeMounts", [])] != [v["name"] for v in spec.get("volumes", [])]:
+        raise ValueError("volumes and volumeMounts are not in the same order: not expressible as Mounts")
+    mounts = []
+    for vm in c.get("volumeMounts", []):
+        v = vols[vm["name"]]
+        if "hostPath" in v:
+            mounts.append(Mount(vm["mountPath"], v["hostPath"]["path"], read_only=vm.get("readOnly"),
+                                host_type=v["hostPath"].get("type", ""), name=vm["name"]))
+        else:
+            mounts.append(Mount(vm["mountPath"], read_only=vm.get("readOnly"), name=vm["name"],
+                                size_limit=v.get("emptyDir", {}).get("sizeLimit", "")))
+    env = {e["name"]: e["value"] for e in c.get("env", [])}
+    secret = frozenset(k for k in env if SandboxSpec(image="x")._secretish(k))
+    sc, csc = spec.get("securityContext", {}), c.get("securityContext", {})
+    s = SandboxSpec(
+        image=c["image"], runtime_class=spec.get("runtimeClassName", ""),
+        run_as=(sc["runAsUser"], sc["runAsGroup"]),
+        fs_group=None if sc.get("fsGroup") == sc["runAsGroup"] else sc.get("fsGroup"),
+        read_only_root=csc.get("readOnlyRootFilesystem", False), drop_caps="capabilities" in csc,
+        image_pull_policy=c.get("imagePullPolicy", ""), command=tuple(c.get("command", ())),
+        working_dir=c.get("workingDir", ""), resources=c.get("resources", {}), mounts=tuple(mounts),
+        env=env, secret_env=secret, active_deadline_s=spec.get("activeDeadlineSeconds"),
+        termination_grace_s=spec.get("terminationGracePeriodSeconds"), container=c["name"])
+    m = pod["metadata"]
+    return s, m["name"], m["namespace"], m.get("labels", {}), m.get("annotations")
+
+
+if sys.argv[1:2] == ["--expressible"]:
+    bad = 0
+    for f in sys.argv[2:]:
+        # samples may carry "<TMP>"-style placeholders for random roots: made absolute for Mount
+        pod = json.loads(pathlib.Path(f).read_text().replace('"<TMP>/', '"/<TMP>/'))
+        s_, n_, ns_, l_, a_ = spec_from_pod(pod)
+        d = diff(pod, pod_manifest(s_, name=n_, namespace=ns_, labels=l_, annotations=a_))
+        print(("ok  " if not d else "FAIL"), f, "renders back field-equal (labels included)" if not d else d[:8])
+        bad += bool(d)
+    sys.exit(1 if bad else 0)
+
+# Every public golden sample also round-trips through spec_from_pod (what a downstream check runs on its
+# private samples).
+for f in sorted(G.glob("*.json")):
+    pod = json.loads(f.read_text())
+    s_, n_, ns_, l_, a_ = spec_from_pod(pod)
+    assert not diff(pod, pod_manifest(s_, name=n_, namespace=ns_, labels=l_, annotations=a_)), f
+print("ok   spec_from_pod round-trips every golden sample")
+
 fails = 0
 for name, spec in CASES.items():
     golden = json.loads((G / f"{name}.json").read_text())
