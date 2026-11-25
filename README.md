@@ -110,6 +110,8 @@ For public allocation snapshots, constructor-failure recovery and opt-in bounded
 
 No cluster at hand? `AGENT_SANDBOX_DRIVER=docker AGENT_SANDBOX_DOCKER_IMAGE=<local image>` runs the same code path in a local Docker container for development and CI. Default runc is **not** a security boundary; production stays on Kubernetes + gVisor. See [Docker driver](docs/docker-driver.md).
 
+A run that needs its own image, resources or mounts? `driver="pod"` with a `SandboxSpec` creates one Pod per Sandbox (no warm pool), with an admission hook, streaming, in-place resize and a watchdog that deletes the Pod if your process dies. See [Pod driver](docs/pod-driver.md).
+
 ## 🔌 Supported agents
 
 | Agent / platform | How | Status |

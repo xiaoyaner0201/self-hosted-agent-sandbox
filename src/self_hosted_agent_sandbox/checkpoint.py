@@ -122,7 +122,7 @@ def create_checkpoint(repo: str, session: str, *, skip_dirs=(), message: str = "
     try:
         real_index = os.path.join(gitdir, "index")
         if os.path.isfile(real_index):
-            shutil.copyfile(real_index, tmp_index)  # stat cache: only changed files are rehashed
+            shutil.copy2(real_index, tmp_index)  # stat cache; keep its mtime so git still rehashes racily-clean entries
         else:
             os.unlink(tmp_index)  # git creates it; an empty file is not a valid index
         env = {"GIT_INDEX_FILE": tmp_index}

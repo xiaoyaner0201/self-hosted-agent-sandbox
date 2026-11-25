@@ -1,0 +1,193 @@
+{
+ "apiVersion": "v1",
+ "kind": "Pod",
+ "metadata": {
+  "name": "cli-codex-agent-one-task-9a8b-ef56",
+  "namespace": "sbx-lab",
+  "labels": {
+   "example.group": "ai",
+   "example.project": "demo-scheduler",
+   "demo-scheduler.provider": "codex",
+   "demo-scheduler.agent": "agent-one",
+   "demo-scheduler.task": "task-9a8b-7c6d"
+  }
+ },
+ "spec": {
+  "runtimeClassName": "gvisor",
+  "restartPolicy": "Never",
+  "automountServiceAccountToken": false,
+  "enableServiceLinks": false,
+  "securityContext": {
+   "runAsNonRoot": true,
+   "runAsUser": 10000,
+   "runAsGroup": 10000,
+   "fsGroup": 10000
+  },
+  "containers": [
+   {
+    "name": "main",
+    "image": "localhost/cli-sandbox:cand-1",
+    "imagePullPolicy": "Never",
+    "command": [
+     "sleep",
+     "infinity"
+    ],
+    "workingDir": "/workspaces/ws-1f2e/task-9a8b/workdir",
+    "env": [
+     {
+      "name": "CLI_PROVIDER",
+      "value": "codex"
+     },
+     {
+      "name": "CLI_RUN_KEY",
+      "value": "run-0123456789abcdef"
+     },
+     {
+      "name": "HOME",
+      "value": "/home/agent"
+     },
+     {
+      "name": "IS_SANDBOX",
+      "value": "1"
+     },
+     {
+      "name": "MULTICA_SERVER_URL",
+      "value": "http://egress-proxy.example:8080/multica"
+     },
+     {
+      "name": "PIP_INDEX_URL",
+      "value": "http://deps-cache.example:8080/pypi/index/"
+     },
+     {
+      "name": "TMPDIR",
+      "value": "/tmp"
+     }
+    ],
+    "resources": {
+     "requests": {
+      "cpu": "250m",
+      "memory": "1Gi",
+      "ephemeral-storage": "64Mi"
+     },
+     "limits": {
+      "cpu": "4",
+      "memory": "4Gi",
+      "ephemeral-storage": "6Gi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "readOnlyRootFilesystem": true,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "home",
+      "mountPath": "/home/agent"
+     },
+     {
+      "name": "tmp",
+      "mountPath": "/tmp"
+     },
+     {
+      "name": "rw-0",
+      "mountPath": "/workspaces/ws-1f2e/task-9a8b/workdir"
+     },
+     {
+      "name": "rw-1",
+      "mountPath": "/xfer"
+     },
+     {
+      "name": "rw-2",
+      "mountPath": "/cli-state/codex"
+     },
+     {
+      "name": "rw-3",
+      "mountPath": "/agent/shared"
+     },
+     {
+      "name": "rw-4",
+      "mountPath": "/agent/env"
+     },
+     {
+      "name": "ro-0",
+      "mountPath": "/workspaces/ws-1f2e/task-9a8b/workdir/.git/config",
+      "readOnly": true
+     },
+     {
+      "name": "ro-1",
+      "mountPath": "/workspaces/ws-1f2e/task-9a8b/workdir/.git/hooks",
+      "readOnly": true
+     }
+    ]
+   }
+  ],
+  "volumes": [
+   {
+    "name": "home",
+    "emptyDir": {
+     "sizeLimit": "1Gi"
+    }
+   },
+   {
+    "name": "tmp",
+    "emptyDir": {
+     "sizeLimit": "2Gi"
+    }
+   },
+   {
+    "name": "rw-0",
+    "hostPath": {
+     "path": "/host/runtime/workspaces/ws-1f2e/task-9a8b/workdir",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "rw-1",
+    "hostPath": {
+     "path": "/host/owners/agent-one/cli-runs/x/xfer",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "rw-2",
+    "hostPath": {
+     "path": "/host/owners/agent-one/cli-home/codex/codex",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "rw-3",
+    "hostPath": {
+     "path": "/host/owners/agent-one/shared",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "rw-4",
+    "hostPath": {
+     "path": "/host/owners/agent-one/env",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "ro-0",
+    "hostPath": {
+     "path": "/host/runtime/workspaces/ws-1f2e/task-9a8b/workdir/.git/config",
+     "type": "File"
+    }
+   },
+   {
+    "name": "ro-1",
+    "hostPath": {
+     "path": "/host/runtime/workspaces/ws-1f2e/task-9a8b/workdir/.git/hooks",
+     "type": "Directory"
+    }
+   }
+  ]
+ }
+}

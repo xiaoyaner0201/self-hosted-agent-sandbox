@@ -145,6 +145,8 @@ class DockerDriverTests(unittest.TestCase):
         self.assertIn('tok=none', out)
         self.assertNotIn('must-not-leak', out)
 
+    @unittest.skipUnless(subprocess.run(['find', '--version'], capture_output=True, text=True).stdout.startswith('find (GNU'),
+                         'the fake runs the in-sandbox pull-back on this host: needs GNU find (Linux; CI has it)')
     def test_host_command_routing_is_the_shared_one(self):
         sb = self.open(agent_sandbox_code_dirs=str(self.code), agent_sandbox_host_commands='git version')
         before = len(self.calls())
