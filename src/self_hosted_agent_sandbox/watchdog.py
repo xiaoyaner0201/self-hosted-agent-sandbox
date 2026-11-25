@@ -1,9 +1,12 @@
 """Detached watchdog: deletes the sandbox when the process that owns it dies without closing it.
 
 Started with ``Sandbox(..., watchdog=True)`` (or ``AGENT_SANDBOX_WATCHDOG=true``) just before the
-sandbox is created. It runs in its own session, so a SIGKILL of the owner's whole process group
-(a CI runner or workflow worker cancelling a job) does not reach it. The owner keeps the write end of
-a pipe; the watchdog blocks reading the other end:
+sandbox is created. It runs in its own session and is not the owner's descendant: it double-forks
+(the intermediate exits at once), so it is reparented to init or the nearest subreaper. A SIGKILL of
+the owner's whole process group (a CI runner or workflow worker cancelling a job) does not reach it,
+and neither does a supervisor that cancels by walking the owner's process tree and killing every
+descendant (agent daemons do that). The owner keeps the write end of a pipe; the watchdog blocks
+reading the other end:
 
 * ``close()`` writes ``done`` and closes the pipe: the watchdog exits and touches nothing;
 * the owner dies (any signal, OOM kill, crash): the kernel closes the pipe, the watchdog reads EOF
@@ -22,22 +25,61 @@ import sys
 import time
 
 
-def start(delete_argv: list[str], log_path: str = "") -> tuple[subprocess.Popen, int]:
-    """Spawn the watchdog; returns (process, write fd). Close the fd after writing b'done' to disarm."""
+class Detached:
+    """Handle of the detached watchdog (not a child of this process): ``pid``, ``poll()``, ``wait()``."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+
+    def poll(self):
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            return 0
+        except PermissionError:
+            return None
+        try:  # a zombie waiting for its new parent to reap it has exited for our purposes
+            with open(f"/proc/{self.pid}/stat") as f:
+                return 0 if f.read().rsplit(")", 1)[1].split()[0] == "Z" else None
+        except OSError:
+            return None
+
+    def wait(self, timeout: float | None = None):
+        end = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if end is not None and time.monotonic() > end:
+                raise subprocess.TimeoutExpired(f"watchdog {self.pid}", timeout)
+            time.sleep(0.05)
+        return 0
+
+
+def start(delete_argv: list[str], log_path: str = "") -> tuple[Detached, int]:
+    """Spawn the watchdog; returns (handle, write fd). Close the fd after writing b'done' to disarm.
+
+    ``--detach`` makes the launched process fork the real watchdog, report its pid and exit, so the
+    watchdog is no longer in this process's tree (reparented) and keeps running when a supervisor
+    kills every descendant of the owner."""
     r, w = os.pipe()
     try:
-        proc = subprocess.Popen([sys.executable, "-m", "self_hosted_agent_sandbox.watchdog",
-                                 json.dumps({"argv": delete_argv, "log": log_path})],
-                                stdin=r, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True, close_fds=True,
-                                env={**os.environ, "PYTHONPATH": _pkg_parent()})
+        launcher = subprocess.Popen([sys.executable, "-m", "self_hosted_agent_sandbox.watchdog", "--detach",
+                                     json.dumps({"argv": delete_argv, "log": log_path})],
+                                    stdin=r, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, close_fds=True,
+                                    env={**os.environ, "PYTHONPATH": _pkg_parent()})
+        try:
+            out, _ = launcher.communicate(timeout=30)
+            pid = int(out.split()[0])
+        except BaseException:
+            launcher.kill()
+            launcher.wait()
+            raise RuntimeError("agent-sandbox: watchdog did not start") from None
     except BaseException:
         os.close(w)
         raise
     finally:
         os.close(r)
     os.set_inheritable(w, False)
-    return proc, w
+    return Detached(pid), w
 
 
 def _pkg_parent() -> str:
@@ -92,5 +134,24 @@ def _main(arg: str) -> int:
     return 0 if rc == 0 else 1
 
 
+def _detach(arg: str) -> int:
+    """Fork the watchdog, print its pid, exit: the watchdog's parent becomes init / the subreaper."""
+    pid = os.fork()
+    if pid:
+        sys.stdout.write(f"{pid}\n")
+        sys.stdout.flush()
+        os._exit(0)
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+    os._exit(_main(arg))
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--detach"]:
+        sys.exit(_detach(sys.argv[2]))
     sys.exit(_main(sys.argv[1]))
