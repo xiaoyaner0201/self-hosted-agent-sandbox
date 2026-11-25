@@ -117,7 +117,7 @@ def main() -> int:
                 assert "command terminated" not in sb.execute("echo x; exit 3")["output"]
                 pod = json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"][0]
                 labels = pod["metadata"]["labels"]
-                assert labels.get("sandbox.example.com/owner") == "canary-agent", labels
+                assert labels.get("agent-sandbox/owner") == "canary-agent", labels  # default label prefix
                 assert pod["spec"]["activeDeadlineSeconds"] == 900
                 assert pod["spec"].get("runtimeClassName") == (a.runtime_class or None)
             for _ in range(60):
@@ -132,9 +132,17 @@ def main() -> int:
                 out = p.stdout.read().decode()
                 assert p.wait(timeout=30) == 0 and out.count("tick") == 3, out
                 p = sb.popen(["sleep", "600"])
-                time.sleep(2)
-                assert sb.signal("TERM", "[s]leep 600")
-                rc = p.wait(timeout=30)
+                for _ in range(60):  # exec start-up under gVisor takes a moment: signal once it runs
+                    if "sleep 600" in sb.execute("ps -eo args 2>/dev/null || cat /proc/[0-9]*/cmdline | tr '\\0' ' '")["output"]:
+                        break
+                    time.sleep(0.5)
+                assert sb.signal("TERM", "[s]leep 600", kill_after=5)
+                try:
+                    rc = p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    ps = sb.execute("ps -eo pid,user,args 2>&1 | head -20")["output"]
+                    p.kill()
+                    raise AssertionError(f"exec stream did not end after TERM+KILL; in-sandbox ps: {ps}")
                 assert rc != 0, rc
             return "streamed 3 lines; TERM stopped a running command"
 

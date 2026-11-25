@@ -1,6 +1,6 @@
 # Least-privilege identity for the `pod` driver (one-shot Pods, no warm pool). Separate from rbac.yaml on
 # purpose: the pool identity there gets no pod create/delete. Apply only where you use driver="pod".
-# pods/resize is needed only for Sandbox.resize() (in-place memory change, Kubernetes >= 1.33).
+# pods/resize (get + patch) is needed only for Sandbox.resize() (in-place memory change, Kubernetes >= 1.33).
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: agent-sandbox-pod, namespace: sbx-pods}
@@ -18,7 +18,7 @@ rules:
   verbs: ["create", "get"]
 - apiGroups: [""]
   resources: ["pods/resize"]
-  verbs: ["patch"]
+  verbs: ["get", "patch"]   # kubectl patch --subresource=resize reads it first
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
