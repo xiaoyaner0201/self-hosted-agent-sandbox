@@ -46,8 +46,9 @@ def dns_name(text: str, max_len: int = 63) -> str:
 class Mount:
     """One volume and its mount, in the order given.
 
-    ``host`` set: a hostPath of ``host_type`` (Directory by default) at ``path``. ``host`` empty: an
-    emptyDir (``size_limit`` optional). ``read_only``: True/False write the ``readOnly`` key, None
+    ``host`` set: a hostPath of ``host_type`` (Directory by default) at ``path``. ``config_map`` set: that
+    ConfigMap of the namespace (read-only is the caller's ``read_only``). Neither: an emptyDir
+    (``size_limit`` optional). ``read_only``: True/False write the ``readOnly`` key, None
     (default) leaves it out (= read-write). ``name`` defaults to ``vol-<index>``.
     """
     path: str
@@ -56,6 +57,7 @@ class Mount:
     host_type: str = "Directory"
     name: str = ""
     size_limit: str = ""
+    config_map: str = ""
 
     @classmethod
     def empty_dir(cls, path: str, size_limit: str = "", *, name: str = "") -> "Mount":
@@ -68,8 +70,10 @@ class Mount:
             raise ValueError(f"host path must be absolute: {self.host!r}")
         if self.host_type not in _PATH_TYPES:
             raise ValueError(f"unknown hostPath type {self.host_type!r}")
-        if self.size_limit and self.host:
+        if self.size_limit and (self.host or self.config_map):
             raise ValueError("size_limit applies to emptyDir mounts only")
+        if self.host and self.config_map:
+            raise ValueError("a mount is a hostPath or a ConfigMap, not both")
 
 
 @dataclass(frozen=True)
@@ -105,12 +109,24 @@ class SandboxSpec:
     active_deadline_s: int | None = None  # cluster-side backstop (Pod activeDeadlineSeconds)
     termination_grace_s: int | None = None
     container: str = "main"
+    # Off by default (0.5.0rc2); for images that need them, e.g. a rootless BuildKit whose newuidmap is setuid:
+    allow_privilege_escalation: bool = False
+    add_caps: tuple = ()                  # capabilities added back after drop ALL (e.g. ("SETUID", "SETGID"))
+    seccomp: str = ""                     # seccompProfile.type, e.g. "Unconfined" / "RuntimeDefault"; "" = leave out
+    apparmor: str = ""                    # appArmorProfile.type; "" = leave out
+    omit_fs_group: bool = False           # leave fsGroup out (an fsGroup makes emptyDirs setgid)
+    readiness_probe: dict = field(default_factory=dict)  # container readinessProbe, verbatim
 
     def __post_init__(self):
         if not self.image:
             raise ValueError("SandboxSpec needs an image")
         if len(self.run_as) != 2 or int(self.run_as[0]) == 0:
             raise ValueError(f"run_as must be a non-root (uid, gid), got {self.run_as!r}")
+        if self.omit_fs_group and self.fs_group is not None:
+            raise ValueError("omit_fs_group and fs_group are exclusive")
+        for cap in self.add_caps:
+            if not re.fullmatch(r"[A-Z][A-Z_]{1,31}", str(cap)):
+                raise ValueError(f"bad capability name {cap!r}")
         if not self.label_prefix.endswith("/"):
             raise ValueError("label_prefix must end with '/'")
         names = [m.name for m in self.mounts if m.name]
@@ -172,6 +188,8 @@ def pod_manifest(spec: SandboxSpec, *, name: str, namespace: str, labels: dict,
             if m.host_type:
                 hp["type"] = m.host_type
             volumes.append({"name": vname, "hostPath": hp})
+        elif m.config_map:
+            volumes.append({"name": vname, "configMap": {"name": m.config_map}})
         else:
             volumes.append({"name": vname, "emptyDir": {"sizeLimit": m.size_limit} if m.size_limit else {}})
         vm = {"name": vname, "mountPath": m.path}
@@ -179,9 +197,17 @@ def pod_manifest(spec: SandboxSpec, *, name: str, namespace: str, labels: dict,
             vm["readOnly"] = bool(m.read_only)
         mounts.append(vm)
     uid, gid = int(spec.run_as[0]), int(spec.run_as[1])
-    csc: dict = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": bool(spec.read_only_root)}
-    if spec.drop_caps:
-        csc["capabilities"] = {"drop": ["ALL"]}
+    csc: dict = {"allowPrivilegeEscalation": bool(spec.allow_privilege_escalation),
+                 "readOnlyRootFilesystem": bool(spec.read_only_root)}
+    if spec.drop_caps or spec.add_caps:
+        caps: dict = {"drop": ["ALL"]} if spec.drop_caps else {}
+        if spec.add_caps:
+            caps["add"] = [str(c) for c in spec.add_caps]
+        csc["capabilities"] = caps
+    if spec.seccomp:
+        csc["seccompProfile"] = {"type": spec.seccomp}
+    if spec.apparmor:
+        csc["appArmorProfile"] = {"type": spec.apparmor}
     container: dict = {"name": spec.container, "image": spec.image}
     if spec.image_pull_policy:
         container["imagePullPolicy"] = spec.image_pull_policy
@@ -190,6 +216,8 @@ def pod_manifest(spec: SandboxSpec, *, name: str, namespace: str, labels: dict,
     if spec.working_dir:
         container["workingDir"] = spec.working_dir
     container["env"] = [{"name": k, "value": v} for k, v in sorted(spec.pod_env().items())]
+    if spec.readiness_probe:
+        container["readinessProbe"] = dict(spec.readiness_probe)
     if spec.resources:
         container["resources"] = spec.resources
     container["securityContext"] = csc
@@ -205,6 +233,8 @@ def pod_manifest(spec: SandboxSpec, *, name: str, namespace: str, labels: dict,
         "securityContext": {"runAsNonRoot": True, "runAsUser": uid, "runAsGroup": gid,
                             "fsGroup": gid if spec.fs_group is None else int(spec.fs_group)},
     })
+    if spec.omit_fs_group:
+        del pod_spec["securityContext"]["fsGroup"]
     if spec.active_deadline_s:
         pod_spec["activeDeadlineSeconds"] = int(spec.active_deadline_s)
     if spec.termination_grace_s is not None:

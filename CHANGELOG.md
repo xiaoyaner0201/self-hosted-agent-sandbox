@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0rc2 — prerelease (home use; not published)
+
+Additive; every new field is off by default, so 0.5.0rc1 Pod JSON (and the golden samples) render unchanged.
+
+- `SandboxSpec`: `allow_privilege_escalation`, `add_caps` (added back after drop ALL), `seccomp` / `apparmor`
+  (profile types), `omit_fs_group`, `readiness_probe` (verbatim); `Mount(config_map=...)`. Enough to run a
+  rootless BuildKit (setuid newuidmap) as a pod-driver sandbox.
+- `agent_sandbox_shell` (`AGENT_SANDBOX_SHELL`): `bash` (default) or `sh` for the SDK's own sandbox scripts,
+  for images without bash. Push-pull sync still needs the GNU tools listed in docs/artifact-pull.md.
+
 ## 0.5.0rc1 — prerelease (home use; not published)
 
 New API only; `Sandbox(...)` and `{output, returncode}` are unchanged. See [docs/pod-driver.md](docs/pod-driver.md).

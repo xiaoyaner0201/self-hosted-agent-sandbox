@@ -573,6 +573,11 @@ class Sandbox:
         self._kubectl = str(_cfg(cc, "agent_sandbox_kubectl", "AGENT_SANDBOX_KUBECTL", "kubectl"))
         self._kubeconfig = str(_cfg(cc, "agent_sandbox_kubeconfig", "AGENT_SANDBOX_KUBECONFIG",
                                     str(Path.home() / ".kube" / "agent-sandbox.yaml")))
+        # Shell the SDK's own sandbox scripts run under. "sh" for images without bash (busybox, e.g. a rootless
+        # BuildKit): the SDK's scripts are POSIX sh; push-pull sync still needs GNU tools (docs/artifact-pull.md).
+        self._shell_name = str(_cfg(cc, "agent_sandbox_shell", "AGENT_SANDBOX_SHELL", "bash"))
+        if self._shell_name not in ("bash", "sh"):
+            raise ValueError(f"agent-sandbox: shell must be 'bash' or 'sh', got {self._shell_name!r}")
         self._ns = str(_cfg(cc, "agent_sandbox_namespace", "AGENT_SANDBOX_NAMESPACE", "sbx"))
         self._pool = str(_cfg(cc, "agent_sandbox_pool", "AGENT_SANDBOX_POOL", "agent-4g"))
         self._container = str(_cfg(cc, "agent_sandbox_container", "AGENT_SANDBOX_CONTAINER", "main"))
@@ -734,7 +739,7 @@ class Sandbox:
         run = list(argv)
         if env_file or cwd:
             d = shlex.quote(cwd or self.cwd)
-            run = ["bash", "-c", f"{self.env_prefix() if env_file else ''}cd {d} 2>/dev/null || cd /\n"
+            run = [self._shell, "-c", f"{self.env_prefix() if env_file else ''}cd {d} 2>/dev/null || cd /\n"
                                  'exec "$@"', "sbx", *run]
         return subprocess.Popen(self._exec_argv(*run, stdin=stdin is not None), stdin=stdin, stdout=stdout,
                                 stderr=stderr, **popen_kw)
@@ -874,7 +879,7 @@ class Sandbox:
         missing = []
         if dirs:
             script = 'for d in "$@"; do [ -d "$d" ] || printf "%s\\n" "$d"; done'
-            out = subprocess.run(self._exec_argv("bash", "-c", script, "_", *dirs), capture_output=True,
+            out = subprocess.run(self._exec_argv(self._shell, "-c", script, "_", *dirs), capture_output=True,
                                  check=True, timeout=30).stdout.decode(errors="replace")
             missing = [x for x in out.splitlines() if x]
         if not getattr(self, "_sync_none", False):
@@ -895,6 +900,11 @@ class Sandbox:
         return bool(fn(memory, limit_memory, cpu)) if fn else False
 
     # ---- kubectl plumbing -------------------------------------------------
+    @property
+    def _shell(self) -> str:
+        """Shell for the SDK's own sandbox scripts (instances built without __init__: bash)."""
+        return self.__dict__.get("_shell_name") or "bash"
+
     def _k(self, *args: str) -> list[str]:
         return [self._kubectl, "--kubeconfig", self._kubeconfig, "-n", self._ns, *args]
 
@@ -905,7 +915,7 @@ class Sandbox:
         return self._drv.exec_argv(*argv, stdin=stdin)
 
     def _exec_simple(self, script: str, timeout: int = 60, inp: bytes | None = None) -> str:
-        r = subprocess.run(self._exec_argv("bash", "-c", script, stdin=inp is not None),
+        r = subprocess.run(self._exec_argv(self._shell, "-c", script, stdin=inp is not None),
                            input=inp, capture_output=True, timeout=timeout)
         if r.returncode != 0:
             raise RuntimeError(f"agent-sandbox exec failed rc={r.returncode}: "
@@ -1152,7 +1162,7 @@ class Sandbox:
         self._pull_bytes = 0
         try:
             with self._spool() as spool:
-                self._fetch_to_spool(self._exec_argv("bash", "-c", script), spool)
+                self._fetch_to_spool(self._exec_argv(self._shell, "-c", script), spool)
                 self._verify_envelope(spool)
                 written, deleted, entries = self._apply_pulled(spool)
         except PullBackError as e:
@@ -1463,7 +1473,7 @@ class Sandbox:
             return ""
         try:
             script = 'for d in "$@"; do [ -d "$d" ] || printf "%s\\n" "$d"; done'
-            out = subprocess.run(self._exec_argv("bash", "-c", script, "_", *dirs),
+            out = subprocess.run(self._exec_argv(self._shell, "-c", script, "_", *dirs),
                                  capture_output=True, timeout=30).stdout.decode(errors="replace")
         except Exception:
             return ""
@@ -1552,13 +1562,13 @@ class Sandbox:
         self.before_command()
         script = f"{self.env_prefix()}cd {shlex.quote(cwd)} 2>/dev/null || cd /\n{command}"
         if stream is None:
-            r = subprocess.run(self._exec_argv("bash", "-c", script), capture_output=True, timeout=timeout,
+            r = subprocess.run(self._exec_argv(self._shell, "-c", script), capture_output=True, timeout=timeout,
                                stdin=subprocess.DEVNULL)
             out = (r.stdout + r.stderr).decode(errors="replace")
             if self._drv.name in ("kubernetes", "pod"):
                 out = _sibling("exec_output").strip_trailer(out, r.returncode)  # kubectl's own trailer
             return {"output": out, "returncode": r.returncode}
-        p = subprocess.Popen(self._exec_argv("bash", "-c", script), stdout=subprocess.PIPE,
+        p = subprocess.Popen(self._exec_argv(self._shell, "-c", script), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         failure: list[BaseException] = []
 
