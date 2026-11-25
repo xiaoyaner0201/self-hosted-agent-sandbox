@@ -1,0 +1,336 @@
+{
+ "apiVersion": "v1",
+ "kind": "Pod",
+ "metadata": {
+  "name": "pi-agent-one-task-9a8b-7c6d-ab12",
+  "namespace": "sbx-lab",
+  "labels": {
+   "example.group": "ai",
+   "example.project": "demo-scheduler",
+   "demo-scheduler.agent": "agent-one",
+   "demo-scheduler.task": "task-9a8b-7c6d"
+  }
+ },
+ "spec": {
+  "runtimeClassName": "gvisor",
+  "restartPolicy": "Never",
+  "automountServiceAccountToken": false,
+  "enableServiceLinks": false,
+  "securityContext": {
+   "runAsNonRoot": true,
+   "runAsUser": 10000,
+   "runAsGroup": 10000,
+   "fsGroup": 10000
+  },
+  "containers": [
+   {
+    "name": "main",
+    "image": "localhost/pi-sandbox:cand-1",
+    "imagePullPolicy": "Never",
+    "command": [
+     "sleep",
+     "infinity"
+    ],
+    "workingDir": "/workspaces/ws-1f2e/task-9a8b/workdir",
+    "env": [
+     {
+      "name": "GIT_AUTHOR_EMAIL",
+      "value": "agent-one@example.invalid"
+     },
+     {
+      "name": "GIT_AUTHOR_NAME",
+      "value": "agent-one"
+     },
+     {
+      "name": "GOPROXY",
+      "value": "http://deps-cache.example:8080/go"
+     },
+     {
+      "name": "GOSUMDB",
+      "value": "off"
+     },
+     {
+      "name": "HOME",
+      "value": "/home/agent"
+     },
+     {
+      "name": "JAVA_TOOL_OPTIONS",
+      "value": "-XX:MaxRAMPercentage=25.0"
+     },
+     {
+      "name": "MULTICA_SERVER_URL",
+      "value": "http://egress-proxy.example:8080/multica"
+     },
+     {
+      "name": "MULTICA_TASK_ID",
+      "value": "task-9a8b-7c6d"
+     },
+     {
+      "name": "MULTICA_TOKEN",
+      "value": "mat_standin0123"
+     },
+     {
+      "name": "NPM_CONFIG_PREFIX",
+      "value": "/agent/env/npm"
+     },
+     {
+      "name": "PIP_CACHE_DIR",
+      "value": "/agent/env/cache/pip"
+     },
+     {
+      "name": "PIP_INDEX_URL",
+      "value": "http://deps-cache.example:8080/pypi/index/"
+     },
+     {
+      "name": "PIP_TRUSTED_HOST",
+      "value": "deps-cache.example"
+     },
+     {
+      "name": "PI_CODING_AGENT_DIR",
+      "value": "/home/agent/.pi"
+     },
+     {
+      "name": "PI_EXT_SANDBOX",
+      "value": "1"
+     },
+     {
+      "name": "PI_HOME_API_KEY",
+      "value": "run-0123456789abcdef"
+     },
+     {
+      "name": "PI_HOME_MODEL",
+      "value": "model-a"
+     },
+     {
+      "name": "PI_HOME_WORKSPACE_SLUG",
+      "value": "ws-demo"
+     },
+     {
+      "name": "PI_SCHEDULER_PROXY_URL",
+      "value": "http://egress-proxy.example:8080"
+     },
+     {
+      "name": "PI_SCHEDULER_RUN_KEY",
+      "value": "run-0123456789abcdef"
+     },
+     {
+      "name": "PI_SKILLS_BASELINE_DIR",
+      "value": "/skills/baseline"
+     },
+     {
+      "name": "PI_SKILLS_READ_DIR",
+      "value": "/skills/mine"
+     },
+     {
+      "name": "PI_SKILLS_STAGING_DIR",
+      "value": "/skills/staging"
+     },
+     {
+      "name": "PI_SKIP_VERSION_CHECK",
+      "value": "1"
+     },
+     {
+      "name": "PI_TELEMETRY",
+      "value": "0"
+     },
+     {
+      "name": "PI_THINKING",
+      "value": "medium"
+     },
+     {
+      "name": "TMPDIR",
+      "value": "/tmp"
+     },
+     {
+      "name": "npm_config_registry",
+      "value": "http://deps-cache.example:8080/npm/"
+     }
+    ],
+    "resources": {
+     "requests": {
+      "cpu": "250m",
+      "memory": "1Gi",
+      "ephemeral-storage": "64Mi"
+     },
+     "limits": {
+      "cpu": "4",
+      "memory": "4Gi",
+      "ephemeral-storage": "6Gi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "readOnlyRootFilesystem": true,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "task-dir",
+      "mountPath": "/workspaces/ws-1f2e/task-9a8b/workdir"
+     },
+     {
+      "name": "skills-mine",
+      "mountPath": "/skills/mine",
+      "readOnly": false
+     },
+     {
+      "name": "skills-staging",
+      "mountPath": "/skills/staging"
+     },
+     {
+      "name": "pi-session",
+      "mountPath": "/run/pi-session"
+     },
+     {
+      "name": "home",
+      "mountPath": "/home/agent"
+     },
+     {
+      "name": "tmp",
+      "mountPath": "/tmp"
+     },
+     {
+      "name": "skills-mine-git",
+      "mountPath": "/skills/mine/.git",
+      "readOnly": true
+     },
+     {
+      "name": "skills-shared",
+      "mountPath": "/skills/shared",
+      "readOnly": true
+     },
+     {
+      "name": "pi-home",
+      "mountPath": "/pi"
+     },
+     {
+      "name": "agent-env",
+      "mountPath": "/agent/env",
+      "readOnly": false
+     },
+     {
+      "name": "agent-shared",
+      "mountPath": "/agent/shared"
+     },
+     {
+      "name": "skills-base",
+      "mountPath": "/skills/baseline",
+      "readOnly": true
+     },
+     {
+      "name": "git-ro-0",
+      "mountPath": "/workspaces/ws-1f2e/task-9a8b/workdir/.git/hooks",
+      "readOnly": true
+     },
+     {
+      "name": "git-ro-1",
+      "mountPath": "/workspaces/ws-1f2e/task-9a8b/workdir/.git/config",
+      "readOnly": true
+     }
+    ]
+   }
+  ],
+  "volumes": [
+   {
+    "name": "task-dir",
+    "hostPath": {
+     "path": "/host/runtime/workspaces/ws-1f2e/task-9a8b/workdir",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "skills-mine",
+    "hostPath": {
+     "path": "/host/owners/agent-one/skills/work-abc",
+     "type": "DirectoryOrCreate"
+    }
+   },
+   {
+    "name": "skills-staging",
+    "hostPath": {
+     "path": "/host/owners/agent-one/cards/c1/staging",
+     "type": "DirectoryOrCreate"
+    }
+   },
+   {
+    "name": "pi-session",
+    "hostPath": {
+     "path": "/host/owners/agent-one/cards/c1/session",
+     "type": "DirectoryOrCreate"
+    }
+   },
+   {
+    "name": "home",
+    "emptyDir": {
+     "sizeLimit": "512Mi"
+    }
+   },
+   {
+    "name": "tmp",
+    "emptyDir": {
+     "sizeLimit": "1Gi"
+    }
+   },
+   {
+    "name": "skills-mine-git",
+    "hostPath": {
+     "path": "/host/owners/agent-one/skills/repo.git",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "skills-shared",
+    "hostPath": {
+     "path": "/host/owners/_shared/skills",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "pi-home",
+    "hostPath": {
+     "path": "/host/owners/agent-one/cards/c1/pi",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "agent-env",
+    "hostPath": {
+     "path": "/host/owners/agent-one/env",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "agent-shared",
+    "hostPath": {
+     "path": "/host/owners/agent-one/shared",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "skills-base",
+    "hostPath": {
+     "path": "/host/owners/_baseline/skills",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "git-ro-0",
+    "hostPath": {
+     "path": "/host/runtime/workspaces/ws-1f2e/task-9a8b/workdir/.git/hooks",
+     "type": "Directory"
+    }
+   },
+   {
+    "name": "git-ro-1",
+    "hostPath": {
+     "path": "/host/runtime/workspaces/ws-1f2e/task-9a8b/workdir/.git/config",
+     "type": "File"
+    }
+   }
+  ]
+ }
+}
