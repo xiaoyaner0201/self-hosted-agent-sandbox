@@ -99,7 +99,10 @@ def main() -> int:
         spec = SandboxSpec(image=a.image, runtime_class=a.runtime_class, owner="canary-agent", run="r1",
                            resources={"requests": {"cpu": "100m", "memory": "256Mi"},
                                       "limits": {"memory": "512Mi"}},
-                           mounts=(Mount.empty_dir("/tmp", "256Mi"),), active_deadline_s=900)
+                           # a read-only root needs a writable HOME (the SDK writes ~/.gitconfig there)
+                           env={"HOME": "/home/canary"},
+                           mounts=(Mount.empty_dir("/tmp", "256Mi"), Mount.empty_dir("/home/canary", "64Mi")),
+                           active_deadline_s=900)
 
         def pod_count():
             return len(json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"])
@@ -152,8 +155,10 @@ def main() -> int:
                 "import sys, time\n"
                 f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
                 "from self_hosted_agent_sandbox import Sandbox, SandboxSpec\n"
+                "from self_hosted_agent_sandbox import Mount\n"
                 f"spec = SandboxSpec(image={a.image!r}, runtime_class={a.runtime_class!r}, owner='canary-agent',"
-                " resources={'requests': {'cpu': '100m', 'memory': '128Mi'}}, active_deadline_s=900)\n"
+                " resources={'requests': {'cpu': '100m', 'memory': '128Mi'}}, active_deadline_s=900,"
+                " env={'HOME': '/home/canary'}, mounts=(Mount.empty_dir('/tmp'), Mount.empty_dir('/home/canary')))\n"
                 f"sb = Sandbox(session='wd', driver='pod', spec=spec, watchdog=True, config={cfg!r})\n"
                 "print('ready', flush=True)\n"
                 "time.sleep(3600)\n")
@@ -211,14 +216,16 @@ def claim_override_poc(k, ns, a):
     "one template per Agent + one claim per card" cannot express per-run specs: that is the reason for the
     pod driver. Applies a template with one image and a claim asking for others, reads the resulting Pod."""
     crd = json.loads(k("get", "crd", "sandboxclaims.extensions.agents.x-k8s.io", "-o", "json").stdout)
-    version = next(v for v in crd["spec"]["versions"] if v.get("served"))
+    version = next(v for v in crd["spec"]["versions"] if v.get("storage")) or next(
+        v for v in crd["spec"]["versions"] if v.get("served"))
+    api = f"extensions.agents.x-k8s.io/{version['name']}"
     claim_props = sorted(version["schema"]["openAPIV3Schema"]["properties"]["spec"].get("properties", {}))
     controller = ""
     for dep in json.loads(k("get", "deploy", "-A", "-o", "json").stdout)["items"]:
         for c in dep["spec"]["template"]["spec"]["containers"]:
             if "agent-sandbox" in c["image"] or "agent-sandbox" in dep["metadata"]["name"]:
                 controller = c["image"].rsplit("/", 1)[-1]
-    template = {"apiVersion": "extensions.agents.x-k8s.io/v1alpha1", "kind": "SandboxTemplate",
+    template = {"apiVersion": api, "kind": "SandboxTemplate",
                 "metadata": {"name": "canary-tpl", "namespace": ns},
                 "spec": {"podTemplate": {"spec": {
                     "runtimeClassName": a.runtime_class or None,
@@ -229,7 +236,7 @@ def claim_override_poc(k, ns, a):
         template["spec"]["podTemplate"]["spec"].pop("runtimeClassName")
     k("apply", "-f", "-", input=json.dumps(template))
     wanted = {"image": "registry.invalid/other:1", "memory": "333Mi", "env": "claim"}
-    claim = {"apiVersion": "extensions.agents.x-k8s.io/v1alpha1", "kind": "SandboxClaim",
+    claim = {"apiVersion": api, "kind": "SandboxClaim",
              "metadata": {"name": "canary-claim", "namespace": ns},
              "spec": {"sandboxTemplateRef": {"name": "canary-tpl"}}}
     # try every override-looking field the served schema offers; the API server prunes or rejects the rest
@@ -255,7 +262,7 @@ def claim_override_poc(k, ns, a):
     k("-n", ns, "delete", "sandboxclaim", "canary-claim", "--wait=false", check=False)
     overridable = {"image": found["image"] == wanted["image"], "resources": found["memory"] == wanted["memory"],
                    "env": found["env.FROM"] == wanted["env"]}
-    return {"controller": controller, "claim_spec_fields": claim_props, "override_fields_tried": sorted(attempted),
+    return {"controller": controller, "api": api, "claim_spec_fields": claim_props, "override_fields_tried": sorted(attempted),
             "claim_accepted": accepted, "stored_spec": stored.get("spec"), "pod_got": found,
             "overridable": overridable,
             "verdict": ("per-claim spec is NOT expressible (only the template decides image/resources)"
