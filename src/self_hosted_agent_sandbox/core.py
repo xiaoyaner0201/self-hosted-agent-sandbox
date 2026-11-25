@@ -429,9 +429,26 @@ class Sandbox:
 
     def __init__(self, *, cwd: str = "", timeout: int = 600, session: str = "default",
                  config: dict | None = None, app: str = "agent-sandbox",
-                 seed_dirs: tuple = (), extra_env_skip: tuple = (), on_allocation=None):
-        cc = config or {}
-        self._driver = _make_driver(self, cc)  # validated before any claim is attempted
+                 seed_dirs: tuple = (), extra_env_skip: tuple = (), on_allocation=None,
+                 driver: str | None = None, spec=None, sync: str | None = None, before_acquire=None,
+                 watchdog: bool | None = None):
+        cc = dict(config or {})
+        if driver is not None:
+            cc["agent_sandbox_driver"] = driver
+        self._app = app
+        self._task_label = _session_label(session)
+        self._watchdog_on = (str(_cfg(cc, "agent_sandbox_watchdog", "AGENT_SANDBOX_WATCHDOG", False)).lower()
+                             in ("true", "1", "yes")) if watchdog is None else bool(watchdog)
+        self._watchdog_proc = None
+        self._driver = _make_driver(self, cc, spec)  # validated before any claim is attempted
+        mode = sync if sync is not None else _cfg(cc, "agent_sandbox_sync", "AGENT_SANDBOX_SYNC",
+                                                  "none" if self._driver.name == "pod" else "push-pull")
+        if mode not in ("none", "push-pull"):
+            raise ValueError(f"agent-sandbox: sync must be 'none' or 'push-pull', got {mode!r}")
+        # none: the code dirs ARE the sandbox's (host mounts at the same paths); nothing is copied either
+        # way and nothing in them is ever reset (a reset would delete the host tree through the mount).
+        self._sync_none = mode == "none"
+        self._before_acquire = before_acquire
         self._kubectl = str(_cfg(cc, "agent_sandbox_kubectl", "AGENT_SANDBOX_KUBECTL", "kubectl"))
         self._kubeconfig = str(_cfg(cc, "agent_sandbox_kubeconfig", "AGENT_SANDBOX_KUBECONFIG",
                                     str(Path.home() / ".kube" / "agent-sandbox.yaml")))
@@ -441,6 +458,11 @@ class Sandbox:
         # Default: one sandbox per session, deleted at close.
         self._persistent = str(_cfg(cc, "agent_sandbox_persistent", "AGENT_SANDBOX_PERSISTENT",
                                     False)).lower() in ("true", "1", "yes")
+        if self._persistent and self._driver.name == "pod":
+            raise ValueError("agent-sandbox: the pod driver is one-shot; persistent mode needs a pool driver")
+        if self._persistent and self._watchdog_on:
+            raise ValueError("agent-sandbox: watchdog deletes the sandbox when this process dies; "
+                             "it cannot be combined with persistent mode")
         self._strict_pull = str(_cfg(cc, "agent_sandbox_strict_pull", "AGENT_SANDBOX_STRICT_PULL",
                                     False)).lower() in ("true", "1", "yes")
         self._pull_pending = False
@@ -472,9 +494,7 @@ class Sandbox:
         self._checkpoint = str(_cfg(cc, "agent_sandbox_checkpoint", "AGENT_SANDBOX_CHECKPOINT",
                                     False)).lower() in ("true", "1", "yes")
         self.cwd, self.timeout = start_cwd, timeout
-        self._app = app
         self._seed_dirs = list(seed_dirs)
-        self._task_label = "".join(ch if ch.isalnum() else "-" for ch in str(session).lower())[:50].strip("-") or "default"
         self._lock = threading.Lock()
         self._claim = None
         self._pod = None
@@ -489,6 +509,10 @@ class Sandbox:
             raise
 
     def _initialize(self) -> None:
+        if self._before_acquire is not None:
+            # Admission (e.g. wait for node memory): blocks or raises before anything is created.
+            resolve = getattr(self._drv, "resolve", None)
+            self._before_acquire(resolve() if resolve else None)
         self._acquire()
         self._drv.prepare(self._prepare_paths(self._code_dirs + self._sync_paths + [self.cwd]))
         self._remote_home = (self._exec_simple("printf %s \"$HOME\"") or "/root").strip() or "/root"
@@ -501,7 +525,7 @@ class Sandbox:
         if self._file_sync is not None:
             self._file_sync.sync(force=True)
         self._push_env(force=True)
-        if self._code_dirs:  # reused claim: mark "now" so only later sandbox edits flow back
+        if self._code_dirs and not self._sync_none:  # reused claim: only later sandbox edits flow back
             self._exec_simple(f"touch {_MARK_FILE}")
 
     # ---- driver seam: claim / exec / release (kubernetes or docker) -----------
@@ -523,6 +547,81 @@ class Sandbox:
             if d != "/" and d not in out:
                 out.append(d)
         return out
+
+    # ---- detached watchdog (watchdog.py) ---------------------------------------
+    def _start_watchdog(self, allocation: Allocation) -> None:
+        """Arm before the create call: the owner can die between create and Ready, too."""
+        from . import watchdog
+        argv = self._drv.watchdog_argv(allocation)
+        self._watchdog_proc, self._watchdog_fd = watchdog.start(
+            argv, str(_cfg(self._config_for_watchdog(), "agent_sandbox_watchdog_log", "AGENT_SANDBOX_WATCHDOG_LOG", "")))
+        logger.info("agent-sandbox: watchdog pid %s armed for %s", self._watchdog_proc.pid, allocation.claim)
+
+    def _config_for_watchdog(self) -> dict:
+        return self.__dict__.get("_config") or {}
+
+    def _disarm_watchdog(self) -> None:
+        proc = self.__dict__.get("_watchdog_proc")
+        if proc is None:
+            return
+        from . import watchdog
+        watchdog.disarm(self._watchdog_fd)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        self._watchdog_proc = None
+
+    # ---- streaming, signals, resize (opt-in extras; execute() stays the main path) ----------
+    def popen(self, argv: list[str], *, stdin=None, stdout=None, stderr=None, env_file: bool = True,
+              cwd: str = "", **popen_kw) -> subprocess.Popen:
+        """Start ``argv`` in the sandbox and return the local Popen of the exec (streams both ways).
+
+        Pushes changed host files and the env file first (``before_command``); with ``env_file`` the
+        command runs under ``bash -c '. <env>; cd <cwd>; exec "$@"'``. Receipt is the caller's: call
+        :meth:`pull` after it exits (push-pull sync). Stop it with :meth:`signal`; killing the local
+        Popen only ends the exec stream, not necessarily the remote process.
+        """
+        self._renew_ttl()
+        if self._pull_pending:
+            self._pull_code()
+        self.before_command()
+        run = list(argv)
+        if env_file or cwd:
+            d = shlex.quote(cwd or self.cwd)
+            run = ["bash", "-c", f"{self.env_prefix() if env_file else ''}cd {d} 2>/dev/null || cd /\n"
+                                 'exec "$@"', "sbx", *run]
+        return subprocess.Popen(self._exec_argv(*run, stdin=stdin is not None), stdin=stdin, stdout=stdout,
+                                stderr=stderr, **popen_kw)
+
+    def signal(self, sig: str = "TERM", pattern: str = "", *, kill_after: float | None = None,
+               timeout: float = 15) -> bool:
+        """Send ``sig`` to processes in the sandbox: those whose command line matches ``pattern``
+        (``pkill -f``), else every process the sandbox user may signal except PID 1. With
+        ``kill_after`` the same set gets SIGKILL that many seconds later. True if the exec ran."""
+        sig = str(sig).upper().removeprefix("SIG")
+        if not re.fullmatch(r"[A-Z0-9]+", sig):
+            raise ValueError(f"bad signal {sig!r}")
+        target = (f"pkill -{sig} -f {shlex.quote(pattern)} 2>/dev/null" if pattern
+                  else f"kill -{sig} -1 2>/dev/null")
+        script = target + "; true"
+        if kill_after:
+            kill = (f"pkill -KILL -f {shlex.quote(pattern)} 2>/dev/null" if pattern else "kill -KILL -1 2>/dev/null")
+            script += f"; sleep {float(kill_after)}; {kill}; true"
+        try:
+            r = subprocess.run(self._exec_argv("sh", "-c", script), capture_output=True,
+                               timeout=timeout + (kill_after or 0))
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def resize(self, *, memory: str | None = None, limit_memory: str | None = None,
+               cpu: str | None = None) -> bool:
+        """Grow (or shrink) the running sandbox's resources in place, without a restart.
+
+        pod/kubernetes drivers: patch the Pod's ``resize`` subresource (Kubernetes in-place resize;
+        RBAC needs ``patch`` on ``pods/resize``); docker: ``docker update``. False when refused or
+        unsupported; the sandbox keeps running unchanged then."""
+        fn = getattr(self._drv, "resize", None)
+        return bool(fn(memory, limit_memory, cpu)) if fn else False
 
     # ---- kubectl plumbing -------------------------------------------------
     def _k(self, *args: str) -> list[str]:
@@ -550,6 +649,8 @@ class Sandbox:
 
     def _observe_allocation(self, allocation: Allocation) -> None:
         self._allocation = allocation
+        if getattr(self, "_watchdog_on", False) and getattr(self, "_watchdog_proc", None) is None:
+            self._start_watchdog(allocation)
         if self._on_allocation is not None:
             # An equal snapshot may follow a failed persistence callback; retry it too.
             self._on_allocation(allocation)
@@ -656,7 +757,7 @@ class Sandbox:
                 + self._code_meta() + self._code_files())
 
     def _make_file_sync(self):
-        if not self._sync_paths and not self._code_dirs:
+        if getattr(self, "_sync_none", False) or (not self._sync_paths and not self._code_dirs):
             return None
         return _FileSync(self._all_files, self._tar_push, self._rm_remote)
 
@@ -667,6 +768,9 @@ class Sandbox:
         A failed attempt leaves the old mark and is retried before the next host push.
         Commands on a Sandbox instance must be serialized by the caller.
         """
+        if getattr(self, "_sync_none", False):
+            self._pull_pending = False  # shared mounts: nothing to receive
+            return (0, 0)
         if not self._code_dirs or self._pod is None:
             return (0, 0)
         dirs = " ".join(shlex.quote(d) for d in self._code_dirs if os.path.isdir(d))
@@ -831,7 +935,7 @@ class Sandbox:
         self._push_env()
         # Reserve receipt before handing control to a command/adapter. Output sinks,
         # timeouts and callbacks can raise before execute() reaches its normal pull.
-        if getattr(self, "_code_dirs", ()):
+        if getattr(self, "_code_dirs", ()) and not getattr(self, "_sync_none", False):
             self._pull_pending = True
 
     @staticmethod
@@ -1043,6 +1147,8 @@ class Sandbox:
     def _reset_remote_dirs(self, dirs: list[str]) -> None:
         """host is the source of truth when a code dir is adopted: drop whatever a reused
         sandbox still holds there (stale files older than the mark would never flow back)."""
+        if getattr(self, "_sync_none", False):
+            return  # the dirs are host mounts: a reset would delete the host tree
         dirs = [d for d in dirs if os.path.isdir(d)]
         if dirs:
             q = " ".join(shlex.quote(d) for d in dirs)
@@ -1061,7 +1167,8 @@ class Sandbox:
         self._code_dirs.extend(new)
         self._drv.prepare(self._prepare_paths(new))
         self._reset_remote_dirs(new)
-        self._exec_simple(f"touch {_MARK_FILE}")
+        if not self._sync_none:
+            self._exec_simple(f"touch {_MARK_FILE}")
         if self._file_sync is None:
             self._file_sync = self._make_file_sync()
         logger.info("agent-sandbox: code dirs now %s", self._code_dirs)
@@ -1107,7 +1214,7 @@ class Sandbox:
             except BaseException:
                 # Also cover callbacks that don't use before_command(). Preserve the
                 # original command error; the next command must receive, not rerun it.
-                if self._code_dirs:
+                if self._code_dirs and not self._sync_none:
                     self._pull_pending = True
                 raise
         finally:
@@ -1195,6 +1302,7 @@ class Sandbox:
                 self._allocation = error.allocation
                 raise
             self._claim = self._pod = None
+            self._disarm_watchdog()
             return target
         finally:
             self._lock.release()
@@ -1217,6 +1325,10 @@ class Sandbox:
         if allocation.driver == "docker":
             return _DockerDriver.release_allocation(allocation, config=config or {}, timeout=timeout,
                                                     poll_interval=poll_interval, on_allocation=on_allocation)
+        if allocation.driver == "pod":
+            from .pod_driver import PodDriver
+            return PodDriver.release_allocation(cls, allocation, config=config, timeout=timeout,
+                                                poll_interval=poll_interval, on_allocation=on_allocation)
         if allocation.driver != "kubernetes":
             raise ValueError(f"unknown sandbox driver {allocation.driver!r}")
         return _KubernetesDriver.release_allocation(cls, allocation, config=config, timeout=timeout,
@@ -1227,9 +1339,12 @@ class Sandbox:
         """Delete every claim kept for ``session`` (persistent mode) without claiming a new one.
         Returns how many delete requests were accepted, not confirmed reclamations."""
         cc = config or {}
-        label = "".join(ch if ch.isalnum() else "-" for ch in str(session).lower())[:50].strip("-") or "default"
+        label = _session_label(session)
         if _driver_name(cc) == "docker":
             return _DockerDriver.release_session(cc, label)
+        if _driver_name(cc) == "pod":
+            from .pod_driver import PodDriver
+            return PodDriver.release_session(cls, cc, label)
         return _KubernetesDriver.release_session(cls, cc, label)
 
     def close(self, *, force_remove: bool = False):
@@ -1245,6 +1360,7 @@ class Sandbox:
                 logger.warning("agent-sandbox: final pull-back failed: %s", e)
             if force_remove or not self._persistent:
                 self._drv.remove()
+                self._disarm_watchdog()
             self._claim = None
 
 
@@ -1253,15 +1369,37 @@ class Sandbox:
 # (host-command routing, env allowlist, two-way code sync, .git allowlist, strict-pull receipt)
 # is the same Sandbox code for every driver.
 
+def _session_label(session) -> str:
+    return "".join(ch if ch.isalnum() else "-" for ch in str(session).lower())[:50].strip("-") or "default"
+
+
 def _driver_name(cc: dict) -> str:
     name = str(_cfg(cc, "agent_sandbox_driver", "AGENT_SANDBOX_DRIVER", "kubernetes")).strip().lower()
-    if name not in ("kubernetes", "docker"):
-        raise ValueError(f"agent-sandbox: unknown sandbox driver {name!r} (kubernetes or docker)")
+    if name not in ("kubernetes", "docker", "pod"):
+        raise ValueError(f"agent-sandbox: unknown sandbox driver {name!r} (kubernetes, pod or docker)")
     return name
 
 
-def _make_driver(sb: "Sandbox", cc: dict):
-    return _DockerDriver(sb, cc) if _driver_name(cc) == "docker" else _KubernetesDriver(sb)
+def _make_driver(sb: "Sandbox", cc: dict, spec=None):
+    name = _driver_name(cc)
+    if name == "pod":
+        from .pod_driver import PodDriver
+        return PodDriver(sb, cc, spec)
+    if spec is not None:
+        raise ValueError(f"agent-sandbox: spec= needs driver='pod' (the {name} driver takes its "
+                         "sandbox shape from its pool/template or docker config)")
+    return _DockerDriver(sb, cc) if name == "docker" else _KubernetesDriver(sb)
+
+
+def _bare_kubectl(cls, cc: dict | None, namespace: str):
+    """A Sandbox shell with only the kubectl plumbing set (recovery paths that must not claim)."""
+    sb = cls.__new__(cls)
+    cc = cc or {}
+    sb._kubectl = str(_cfg(cc, "agent_sandbox_kubectl", "AGENT_SANDBOX_KUBECTL", "kubectl"))
+    sb._kubeconfig = str(_cfg(cc, "agent_sandbox_kubeconfig", "AGENT_SANDBOX_KUBECONFIG",
+                              str(Path.home() / ".kube" / "agent-sandbox.yaml")))
+    sb._ns = namespace
+    return sb
 
 
 class _KubernetesDriver:
@@ -1335,6 +1473,13 @@ class _KubernetesDriver:
 
     def release_config(self) -> dict:
         return {"agent_sandbox_kubectl": self.sb._kubectl, "agent_sandbox_kubeconfig": self.sb._kubeconfig}
+
+    def resize(self, memory, limit_memory, cpu) -> bool:
+        from .pod_driver import resize_pod
+        return resize_pod(self.sb, self.sb._container, memory, limit_memory, cpu)
+
+    def watchdog_argv(self, allocation) -> list[str]:
+        return self.sb._k("delete", "sandboxclaim", allocation.claim, "--ignore-not-found=true", "--wait=false")
 
     @staticmethod
     def release_allocation(cls, allocation, *, config, timeout, poll_interval, on_allocation):
@@ -1589,6 +1734,19 @@ class _DockerDriver:
 
     def release_config(self) -> dict:
         return {"agent_sandbox_driver": "docker", "agent_sandbox_docker": self.bin}
+
+    def resize(self, memory, limit_memory, cpu) -> bool:
+        mem = limit_memory or memory
+        args = (["--memory", mem, "--memory-swap", mem] if mem else []) + (["--cpus", cpu] if cpu else [])
+        if not args or not self.sb._pod:
+            return False
+        r = self._run("update", *args, self.sb._pod, timeout=30)
+        if r.returncode != 0:
+            logger.warning("agent-sandbox: docker update refused: %s", r.stderr.strip()[:200])
+        return r.returncode == 0
+
+    def watchdog_argv(self, allocation) -> list[str]:
+        return [self.bin, "rm", "-f", allocation.claim]
 
     @staticmethod
     def _bare(cc: dict) -> "_DockerDriver":
