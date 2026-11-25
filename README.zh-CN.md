@@ -110,6 +110,8 @@ sb.close()  # 兼容旧行为：只发起异步删除，不代表已回收
 
 手边没有集群？设 `AGENT_SANDBOX_DRIVER=docker AGENT_SANDBOX_DOCKER_IMAGE=<本地镜像>`，同一条代码路径就跑在本机 Docker 容器里，用于开发和 CI。默认 runc **不是**安全隔离，生产仍用 k8s + gVisor。见 [Docker 驱动](docs/docker-driver.md)。
 
+某次运行要自己的镜像、资源或挂载？用 `driver="pod"` 加 `SandboxSpec`，每个 Sandbox 建一个 Pod（不走预热池），带准入钩子、流式执行、原地扩内存，以及进程死掉也会删 Pod 的 watchdog。见 [Pod 驱动](docs/pod-driver.md)。
+
 ## 🔌 支持哪些 Agent
 
 | Agent / 平台 | 接法 | 现状 |

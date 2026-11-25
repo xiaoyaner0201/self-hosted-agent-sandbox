@@ -25,9 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Canary (admin kubeconfig from the runner, never from the repository)
-        env:
-          KUBECONFIG: ${{ runner.temp }}/../kubeconfig-canary
+      - name: Canary (KUBECONFIG comes from the runner environment, never from the repository)
         run: |
           python3 tests/k3s_canary.py --image "${{ inputs.image }}" \
             --runtime-class "${{ inputs.runtime_class }}" --namespace "${{ inputs.namespace }}" \

@@ -786,16 +786,27 @@ class Sandbox:
         self._suspended = True
         return True
 
-    def resume(self, *, wait: float = 300, poll: float = 0.5) -> float | None:
+    def resume(self, *, wait: float = 300, poll: float = 0.5, t0: float | None = None) -> float | None:
         """Make a suspended Sandbox run again and wait until it accepts exec. Returns None when it was
         running all along, else the seconds waited. Raises :class:`Queued` when not ready within ``wait``
         (the Sandbox stays Running/queued: call again to keep its place, e.g. behind a Kueue gate).
+        ``t0`` (monotonic; default now) starts the budget: time spent waiting for this Sandbox's lock
+        behind another command's resume counts too, so every queued caller gets its answer in ``wait``.
 
         After a resume the Pod is new: ``/tmp`` is empty and every process is gone. The SDK's state
         (env file, pull-back mark) is rebuilt and code dirs a disk no longer has are pushed again."""
         if self._drv.name != "kubernetes" or not self._pod:
             return None
-        t0 = time.monotonic()
+        t0 = time.monotonic() if t0 is None else t0
+        guard = self._pull_guard()
+        if not guard.acquire(timeout=max(0.0, t0 + wait - time.monotonic())):
+            raise Queued(time.monotonic() - t0, "waiting behind another command that is resuming this sandbox")
+        try:
+            return self._resume_locked(t0, wait, poll)
+        finally:
+            guard.release()
+
+    def _resume_locked(self, t0: float, wait: float, poll: float) -> float | None:
         deadline = t0 + wait
         why, patched = "starting", False
 

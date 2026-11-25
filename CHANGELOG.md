@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.5.0rc1 — prerelease (home use; not published)
+
+New API only; `Sandbox(...)` and `{output, returncode}` are unchanged. See [docs/pod-driver.md](docs/pod-driver.md).
+
+- `pod` driver (`driver="pod"` + `SandboxSpec`/`Mount`): one Pod per Sandbox, rendered per call (image,
+  runtimeClass, run-as, read-only root, resources, hostPath/emptyDir mounts, env allowlist with
+  secret-looking names refused unless listed, standard owner/run/app/elastic labels, activeDeadline).
+  No warm pool. Golden gate: Pod JSON field-equal to an existing scheduler's manifests except labels.
+  RBAC example `cluster/rbac-pod-driver.yaml` (with `pods/resize`); `cluster/rbac.yaml` is unchanged.
+- `before_acquire(spec)` admission hook (raise `AdmissionTimeout` to refuse); `popen()` streaming,
+  `signal()` (by pattern via a /proc scan, works without procps), `resize()` (in-place memory,
+  `pods/resize`), `watchdog=True`: a detached process deletes the Pod when its owner dies (also SIGKILL
+  of the owner's process group; measured 1.2 s on k3s).
+- `lazy=True`: claim on the first command that needs the sandbox; confined host commands and
+  `close()` never claim. `suspend()` / `resume()` hibernation for the kubernetes driver (`Queued` when
+  not admitted within the budget; lock waits count against it).
+- Sync fixes from downstream adapters, now in core: bounded pull-back (disk spool, byte/member/manifest
+  budgets, deadline; heap stays ~4.5 MiB for 8–128 MiB transfers, the 0.4.x path held 10×), verified
+  envelope kept, staged publish before any deletion, host type conflicts fail closed without ACK;
+  ctime selection (`cp -a`/`tar xp`/`rsync -a` edits come back); change-only streaming push with
+  repo-gitconfig fail-closed; kubectl's `command terminated with exit code N` trailer stripped;
+  a task root `/workspaces/<ws>/<task>` stands for its `workdir`. Opt-in: output note on a failed
+  pull-back (`agent_sandbox_pull_note`), keep a sandbox whose final pull-back failed
+  (`agent_sandbox_pull_retain_ttl`). Suites ported verbatim in `tests/ported/` (123 checks).
+- Fix: checkpoint index copy keeps its mtime (racy-git made `checkpoint_unit` flaky, 1/8 → 0/20).
+- CI: `check.yml` (offline gates, every PR; act-compatible), `ci.yml` adds them, `k3s-canary.yml`
+  (manual, trusted runner): first live-cluster canary, 7/7 on k3s v1.37 + agent-sandbox v1.0.9.
+- Remote requirements: GNU findutils/tar/coreutils/sed (see docs/artifact-pull.md).
+
+## Unreleased (0.4.x line, included above)
 
 - Add opt-in git checkpoints (`agent_sandbox_checkpoint` / `AGENT_SANDBOX_CHECKPOINT`):
   after each command whose edits were received, the host work tree is recorded on

@@ -109,6 +109,29 @@ class HibernateTests(unittest.TestCase):
         self.state.write_text(json.dumps(s))
         self.assertIsNotNone(self.sb.resume(wait=5, poll=0.05))
 
+    def test_lock_wait_counts_against_the_budget(self):
+        import threading
+        import time
+        self.sb.suspend()
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with self.sb._pull_guard():
+                held.set()
+                release.wait(10)
+        t = threading.Thread(target=hold)
+        t.start()
+        held.wait(5)
+        t0 = time.monotonic()
+        with self.assertRaises(Queued) as e:
+            self.sb.resume(wait=1)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertIn("behind another command", e.exception.why)
+        release.set()
+        t.join()
+        self.assertIsNotNone(self.sb.resume(wait=10, poll=0.05))
+
     def test_other_drivers_do_not_suspend(self):
         real = self.sb._driver
         self.sb._driver = type("D", (), {"name": "pod"})()
