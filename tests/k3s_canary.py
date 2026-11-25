@@ -133,14 +133,14 @@ def main() -> int:
                 assert p.wait(timeout=30) == 0 and out.count("tick") == 3, out
                 p = sb.popen(["sleep", "600"])
                 for _ in range(60):  # exec start-up under gVisor takes a moment: signal once it runs
-                    if "sleep 600" in sb.execute("ps -eo args 2>/dev/null || cat /proc/[0-9]*/cmdline | tr '\\0' ' '")["output"]:
+                    if "sleep600" in sb.execute("cat /proc/[0-9]*/cmdline 2>/dev/null | tr -d '\\0'")["output"]:
                         break
                     time.sleep(0.5)
                 assert sb.signal("TERM", "[s]leep 600", kill_after=5)
                 try:
                     rc = p.wait(timeout=30)
                 except subprocess.TimeoutExpired:
-                    ps = sb.execute("ps -eo pid,user,args 2>&1 | head -20")["output"]
+                    ps = sb.execute("for d in /proc/[0-9]*; do echo ${d#/proc/} $(tr '\\0' ' ' < $d/cmdline); done")["output"]
                     p.kill()
                     raise AssertionError(f"exec stream did not end after TERM+KILL; in-sandbox ps: {ps}")
                 assert rc != 0, rc
@@ -253,8 +253,13 @@ def claim_override_poc(k, ns, a):
         if field in claim_props:
             attempted[field] = True
     claim["spec"].update({"env": [{"name": "FROM", "value": wanted["env"]}]} if "env" in claim_props else {})
+    env_schema = version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"].get("env", {})
+    item = env_schema.get("items", {}).get("properties", {})
+    if "containerName" in item:  # v1beta1: per-container env entries
+        claim["spec"]["env"] = [{"containerName": "main", "name": "FROM", "value": wanted["env"]}]
     r = k("apply", "-f", "-", input=json.dumps(claim), check=False)
     accepted = r.returncode == 0
+    apply_error = r.stderr.strip()[:300]
     stored = json.loads(k("-n", ns, "get", "sandboxclaim", "canary-claim", "-o", "json", check=False).stdout or "{}")
     pod = {}
     for _ in range(90):
@@ -271,7 +276,8 @@ def claim_override_poc(k, ns, a):
     overridable = {"image": found["image"] == wanted["image"], "resources": found["memory"] == wanted["memory"],
                    "env": found["env.FROM"] == wanted["env"]}
     return {"controller": controller, "api": api, "claim_spec_fields": claim_props, "override_fields_tried": sorted(attempted),
-            "claim_accepted": accepted, "stored_spec": stored.get("spec"), "pod_got": found,
+            "claim_accepted": accepted, "apply_error": apply_error, "env_item_fields": sorted(item),
+            "stored_spec": stored.get("spec"), "pod_got": found,
             "overridable": overridable,
             "verdict": ("per-claim spec is NOT expressible (only the template decides image/resources)"
                         if not any(overridable.values()) else "some per-claim overrides work: see overridable")}

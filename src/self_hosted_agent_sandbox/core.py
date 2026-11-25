@@ -194,6 +194,19 @@ _CLAIM_API = "extensions.agents.x-k8s.io/v1beta1"
 _STATE_DIR = "/tmp/.agent-sbx"
 _ENV_FILE = f"{_STATE_DIR}/env.sh"
 _EVERY_PID = "-" + "1"  # kill(2) target: every process the caller may signal
+# signal(): send $1 to every process whose command line contains the extended regex $2 (like pkill -f),
+# except this shell and its parent. Exit 0 also when nothing matched.
+_SIGNAL_MATCHING = r"""
+me=$$; up=$PPID
+for d in /proc/[0-9]*; do
+  p=${d#/proc/}
+  [ "$p" = "$me" ] || [ "$p" = "$up" ] || [ "$p" = 1 ] && continue
+  c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  [ -n "$c" ] || continue
+  if printf '%s\n' "$c" | grep -Eq -- "$2"; then kill -"$1" "$p" 2>/dev/null || :; fi
+done
+exit 0
+"""
 _MARK_FILE = f"{_STATE_DIR}/mark"
 # Host-identity names that must come from the sandbox itself (or the shell breaks / lies);
 # never forwarded, even when the allowlist names them.
@@ -737,13 +750,15 @@ class Sandbox:
             raise ValueError(f"bad signal {sig!r}")
 
         def send(s: str) -> bool:
-            argv = (["pkill", f"-{s}", "-f", "--", pattern] if pattern
+            # /proc scan in POSIX sh: images without procps (no ps/pkill) work too. The scanning shell and
+            # its parent never match (their command lines contain the pattern as an argument).
+            argv = (["sh", "-c", _SIGNAL_MATCHING, "sh", s, pattern] if pattern
                     else ["sh", "-c", f"kill -{s} -- " + _EVERY_PID])
             try:
                 r = subprocess.run(self._exec_argv(*argv), capture_output=True, timeout=timeout)
             except (OSError, subprocess.SubprocessError):
                 return False
-            return r.returncode in (0, 1) if pattern else True  # pkill 1 = nothing matched
+            return r.returncode == 0 if pattern else True
         ok = send(sig)
         if kill_after:
             time.sleep(float(kill_after))

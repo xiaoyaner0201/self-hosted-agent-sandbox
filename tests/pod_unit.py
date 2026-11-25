@@ -164,6 +164,7 @@ class PodDriverTests(unittest.TestCase):
         self.assertEqual(out.decode(), f"got hello in {self.task}\n")
         self.assertEqual(p.returncode, 0)
 
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "signal() scans /proc in the sandbox; the fake runs it on this host")
     def test_signal_by_pattern(self):
         sb = self.open()
         marker = f"sbx-sleep-{os.getpid()}"
