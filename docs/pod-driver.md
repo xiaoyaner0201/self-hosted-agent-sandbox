@@ -35,6 +35,11 @@ specs therefore need one template (and pool) per spec, or this driver.
 Also: `popen(argv)` streams both ways, `signal(sig, pattern)` signals in the sandbox, `resize(memory=…,
 limit_memory=…)` changes memory in place (Kubernetes ≥ 1.33, RBAC `pods/resize` get+patch).
 
+Images that need more than the defaults (0.5.0rc2, all off by default): `allow_privilege_escalation`,
+`add_caps=("SETUID", "SETGID")`, `seccomp="Unconfined"`, `apparmor="Unconfined"`, `omit_fs_group=True`,
+`readiness_probe={...}` and `Mount("/etc/x", config_map="x", read_only=True)`; with `agent_sandbox_shell="sh"`
+the SDK's own scripts run under `sh` (busybox images). Example: a rootless BuildKit build sandbox.
+
 Environment: `env` names that look like credentials (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*PASSWORD*`) are refused
 unless listed in `secret_env`; `env_allow` restricts names further. Labels: `<prefix>owner|run|app|elastic|session`
 (`label_prefix`, default `agent-sandbox/`).
