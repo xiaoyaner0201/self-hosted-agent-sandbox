@@ -43,6 +43,10 @@ def main() -> int:
     have_gnu = gnu()
     failed = skipped = 0
     for label, rel, needs_gnu in GATES:
+        if not (ROOT / rel[0]).is_file():  # a gate added by a later change is not here yet
+            print(f"SKIP {label} (not in this tree)", flush=True)
+            skipped += 1
+            continue
         if needs_gnu and not have_gnu:
             print(f"SKIP {label} (GNU tar/find/touch/xargs not found)", flush=True)
             skipped += 1
