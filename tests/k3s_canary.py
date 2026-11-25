@@ -254,7 +254,7 @@ def claim_override_poc(k, ns, a):
     # The claim schema has no image/resources/podTemplate field: only env and metadata can differ per claim.
     claim = {"apiVersion": api, "kind": "SandboxClaim", "metadata": {"name": "canary-claim", "namespace": ns},
              "spec": {"warmPoolRef": {"name": "canary-pool"}, "env": [env_entry],
-                      "additionalPodMetadata": {"labels": {"canary/per-claim": "yes"}}}}
+                      "additionalPodMetadata": {"labels": {"sandbox.users.io/per-claim": "yes"}}}}
     attempted = ["env", "additionalPodMetadata.labels"]
     probe = json.loads(json.dumps(claim))
     probe["metadata"]["name"] = "canary-claim-image"
@@ -281,12 +281,12 @@ def claim_override_poc(k, ns, a):
                 for p_ in json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"]]
     if not pod:  # no bound sandbox name: take the claim's Pod by its per-claim label, if any
         for p_ in json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"]:
-            if p_["metadata"].get("labels", {}).get("canary/per-claim") == "yes":
+            if p_["metadata"].get("labels", {}).get("sandbox.users.io/per-claim") == "yes":
                 pod = p_
     c0 = (pod.get("spec", {}).get("containers") or [{}])[0]
     env = {e["name"]: e.get("value") for e in c0.get("env", [])}
     found = {"image": c0.get("image"), "memory": c0.get("resources", {}).get("requests", {}).get("memory"),
-             "env.FROM": env.get("FROM"), "label": pod.get("metadata", {}).get("labels", {}).get("canary/per-claim"),
+             "env.FROM": env.get("FROM"), "label": pod.get("metadata", {}).get("labels", {}).get("sandbox.users.io/per-claim"),
              "from_warm_pool": bool(pod)}
     k("-n", ns, "delete", "sandboxclaim", "canary-claim", "--wait=false", check=False)
     overridable = {"image": found["image"] == wanted["image"], "resources": found["memory"] == wanted["memory"],
