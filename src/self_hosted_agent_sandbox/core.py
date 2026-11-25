@@ -539,7 +539,7 @@ class Sandbox:
                  config: dict | None = None, app: str = "agent-sandbox",
                  seed_dirs: tuple = (), extra_env_skip: tuple = (), on_allocation=None,
                  driver: str | None = None, spec=None, sync: str | None = None, before_acquire=None,
-                 watchdog: bool | None = None):
+                 watchdog: bool | None = None, lazy: bool = False):
         cc = dict(config or {})
         if driver is not None:
             cc["agent_sandbox_driver"] = driver
@@ -614,12 +614,32 @@ class Sandbox:
         self._env_digest = None
         self._allocation: Allocation | None = None
         self._on_allocation = on_allocation
-        try:
-            self._initialize()
-        except BaseException as error:
-            # Preserve the original error type/cause, but never lose a possible allocation.
-            setattr(error, "allocation", self._allocation)
-            raise
+        self._file_sync = None
+        self._started = False
+        self._start_lock = threading.Lock()
+        if not lazy:
+            self._start()
+
+    def _start(self) -> None:
+        """Claim and initialize (at construction, or with ``lazy=True`` the first time something has to
+        run in the sandbox). Confined host commands and close() never claim."""
+        if self.__dict__.get("_started", True):
+            return
+        with self._start_lock:
+            if self._started:
+                return
+            try:
+                self._initialize()
+            except BaseException as error:
+                # Preserve the original error type/cause, but never lose a possible allocation.
+                setattr(error, "allocation", self._allocation)
+                raise
+            self._started = True
+
+    @property
+    def started(self) -> bool:
+        """False while a ``lazy=True`` sandbox has not been claimed yet."""
+        return self.__dict__.get("_started", True)
 
     def _initialize(self) -> None:
         if self._before_acquire is not None:
@@ -693,6 +713,7 @@ class Sandbox:
         :meth:`pull` after it exits (push-pull sync). Stop it with :meth:`signal`; killing the local
         Popen only ends the exec stream, not necessarily the remote process.
         """
+        self._start()
         self._renew_ttl()
         if self._pull_pending:
             self._pull_code()
@@ -1475,6 +1496,7 @@ class Sandbox:
 
     def before_command(self) -> None:
         """Push changed files and env; call right before running a command in the sandbox."""
+        self._start()
         if getattr(self, "_pull_pending", False):
             # Never push a stale host copy over an unreceived remote edit.
             # Recovery failure blocks this command even in best-effort mode.
@@ -1496,7 +1518,8 @@ class Sandbox:
         return f"[ -r {_ENV_FILE} ] && . {_ENV_FILE} >/dev/null 2>&1\n"
 
     def exec_argv(self, *argv: str, stdin: bool = False) -> list[str]:
-        """kubectl (or docker) argv that runs ``argv`` in the sandbox container."""
+        """kubectl (or docker) argv that runs ``argv`` in the sandbox container (claims a lazy sandbox)."""
+        self._start()
         return self._exec_argv(*argv, stdin=stdin)
 
     def _default_run(self, command: str, cwd: str, timeout: int, stream=None) -> dict:
@@ -1717,6 +1740,9 @@ class Sandbox:
         new = [d for d in task_dirs(cwd, self._task_files) if d not in self._code_dirs]
         if not new:
             return
+        if not self.started:
+            self._code_dirs.extend(new)  # adopted by the start-up push
+            return
         if self._pull_pending:
             self._pull_code()  # adoption must not reset the mark past an unreceived delta
         self._code_dirs.extend(new)
@@ -1746,7 +1772,12 @@ class Sandbox:
 
     def _execute(self, command: str, cwd: str = "", *, timeout: int | None = None,
                  run_in_sandbox=None, stream=None) -> dict:
-        self._renew_ttl()
+        if not self.started:
+            self._ensure_code_dirs(cwd or self.cwd)
+            for m in _TASK_PATH_RE.finditer(command):
+                self._ensure_code_dirs(m.group(0))
+            if not self._is_host_command(command, cwd or self.cwd):
+                self._start()
         if self._pull_pending:
             self._pull_code()
         self._ensure_code_dirs(cwd or self.cwd)

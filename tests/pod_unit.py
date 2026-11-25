@@ -212,6 +212,30 @@ class PodDriverTests(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual(self.data()["pods"], {})
 
+    # ---- lazy claim --------------------------------------------------------------------------
+    def test_lazy_claims_on_first_sandbox_command_only(self):
+        subprocess.run(["git", "init", "-q", str(self.task)], check=True)
+        self.cfg["agent_sandbox_host_commands"] = "git status"
+        self.cfg["agent_sandbox_code_dirs"] = str(self.task)
+        sb = self.open(lazy=True)
+        self.assertFalse(sb.started)
+        self.assertFalse(self.state.exists(), "constructing a lazy sandbox calls nothing")
+        r = sb.execute("git status --short", str(self.task))
+        self.assertEqual(r["returncode"], 0)
+        self.assertFalse(sb.started, "a confined host command needs no sandbox")
+        self.assertFalse(self.state.exists())
+        r = sb.execute("echo in-sandbox")
+        self.assertEqual(r, {"output": "in-sandbox\n", "returncode": 0})
+        self.assertTrue(sb.started)
+        self.assertEqual(len(self.data()["pods"]), 1)
+        sb.execute("true")
+        self.assertEqual(sum(c["args"][0] == "create" for c in self.calls()), 1, "claimed once")
+
+    def test_lazy_close_without_use_calls_nothing(self):
+        sb = self.open(lazy=True)
+        sb.close()
+        self.assertFalse(self.state.exists())
+
     # ---- watchdog ----------------------------------------------------------------------------
     def owner_script(self, close: bool) -> str:
         return textwrap.dedent(f"""
