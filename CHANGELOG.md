@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0rc3 — prerelease (home use; not published)
+
+- Fix: the detached watchdog double-forks, so it is no longer a descendant of the owner. A supervisor
+  that cancels by walking the owner's process tree and SIGKILLing every descendant (agent daemons do)
+  used to kill the watchdog in the same sweep and leave the Pod behind. Its pid is reported through the
+  launcher; `Sandbox._watchdog_proc` is now a small handle (`pid`, `poll()`, `wait()`). Pipe protocol
+  unchanged (`done` disarms, EOF without it deletes).
+
 ## 0.5.0rc2 — prerelease (home use; not published)
 
 Additive; every new field is off by default, so 0.5.0rc1 Pod JSON (and the golden samples) render unchanged.

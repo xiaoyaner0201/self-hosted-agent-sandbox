@@ -23,6 +23,30 @@ FAKE = Path(__file__).with_name("fake_pod_kubectl.py").resolve()
 SRC = str(Path(__file__).resolve().parent.parent / "src")
 
 
+def _descendants(root: int) -> list:
+    """Every process whose ppid chain reaches ``root`` (Linux /proc, else ps)."""
+    parent = {}
+    try:
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/stat") as f:
+                        parent[int(d)] = int(f.read().rsplit(")", 1)[1].split()[1])
+                except OSError:
+                    pass
+    except FileNotFoundError:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            a, b = line.split()
+            parent[int(a)] = int(b)
+    found, frontier = [], {root}
+    while frontier:
+        nxt = {p for p, pp in parent.items() if pp in frontier and p not in found and p != root}
+        found += sorted(nxt)
+        frontier = nxt
+    return found
+
+
 class PodDriverTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -274,6 +298,30 @@ class PodDriverTests(unittest.TestCase):
             time.sleep(0.1)
         else:
             self.fail("watchdog did not exit")
+
+    def test_watchdog_survives_a_supervisor_that_kills_every_descendant(self):
+        """A supervisor that cancels by walking the owner's process tree (ppid ancestry, regardless of session or
+        process group) and SIGKILLs every descendant must not take the watchdog with it. Agent daemons do that
+        (TERM the group, short grace, then SIGKILL all retained descendants); a watchdog that is still the owner's
+        child dies in the same sweep and the Pod is left behind."""
+        owner = subprocess.Popen([sys.executable, "-c", self.owner_script(close=False)], stdout=subprocess.PIPE,
+                                 start_new_session=True)
+        wd_pid = int(owner.stdout.readline())
+        owner.stdout.close()
+        self.assertEqual(len(self.data()["pods"]), 1)
+        tree = _descendants(owner.pid)
+        for pid in [owner.pid, *tree]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        owner.wait()
+        self.assertNotIn(wd_pid, tree, "watchdog is still in the owner's process tree")
+        for _ in range(100):
+            if not self.data()["pods"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.data()["pods"], {}, "watchdog removed the orphaned Pod")
 
     def test_watchdog_is_disarmed_by_close(self):
         out = subprocess.run([sys.executable, "-c", self.owner_script(close=True)], capture_output=True, timeout=60)
