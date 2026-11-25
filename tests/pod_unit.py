@@ -17,6 +17,7 @@ import unittest
 import unittest.mock
 
 from self_hosted_agent_sandbox import AdmissionTimeout, Allocation, Mount, ReleaseError, Sandbox, SandboxSpec
+from self_hosted_agent_sandbox.spec import pod_manifest
 
 FAKE = Path(__file__).with_name("fake_pod_kubectl.py").resolve()
 SRC = str(Path(__file__).resolve().parent.parent / "src")
@@ -53,7 +54,8 @@ class PodDriverTests(unittest.TestCase):
 
     def open(self, **kw):
         kw.setdefault("spec", self.spec())
-        sb = Sandbox(cwd=str(self.task), session="Card 1", app="unit", config=self.cfg, driver="pod", **kw)
+        kw.setdefault("config", self.cfg)
+        sb = Sandbox(cwd=str(self.task), session="Card 1", app="unit", driver="pod", **kw)
         self.addCleanup(lambda: sb.close(force_remove=True))
         return sb
 
@@ -286,6 +288,45 @@ class PodDriverTests(unittest.TestCase):
     def test_watchdog_refuses_persistent(self):
         with self.assertRaises(ValueError):
             Sandbox(cwd=str(self.task), config=dict(self.cfg, agent_sandbox_persistent=True), watchdog=True)
+
+    # ---- 0.5.0rc2: Pod shapes that need more than the defaults (e.g. a rootless BuildKit) -----
+    def test_extra_security_fields_render_only_when_set(self):
+        plain = pod_manifest(self.spec(), name="p", namespace="n", labels={})
+        c = plain["spec"]["containers"][0]
+        self.assertEqual(c["securityContext"], {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                "capabilities": {"drop": ["ALL"]}})
+        self.assertNotIn("readinessProbe", c)
+        self.assertIn("fsGroup", plain["spec"]["securityContext"])
+        probe = {"exec": {"command": ["buildctl", "debug", "workers"]}, "periodSeconds": 1, "failureThreshold": 60}
+        s = self.spec(allow_privilege_escalation=True, add_caps=("SETUID", "SETGID"), seccomp="Unconfined",
+                      apparmor="Unconfined", omit_fs_group=True, readiness_probe=probe,
+                      mounts=(Mount("/etc/cfg", config_map="cfg", read_only=True, name="cfg"),))
+        m = pod_manifest(s, name="p", namespace="n", labels={})
+        c = m["spec"]["containers"][0]
+        self.assertEqual(c["securityContext"], {
+            "allowPrivilegeEscalation": True, "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"], "add": ["SETUID", "SETGID"]},
+            "seccompProfile": {"type": "Unconfined"}, "appArmorProfile": {"type": "Unconfined"}})
+        self.assertEqual(c["readinessProbe"], probe)
+        self.assertNotIn("fsGroup", m["spec"]["securityContext"])
+        self.assertEqual(m["spec"]["volumes"], [{"name": "cfg", "configMap": {"name": "cfg"}}])
+        self.assertEqual(c["volumeMounts"], [{"name": "cfg", "mountPath": "/etc/cfg", "readOnly": True}])
+
+    def test_bad_extra_fields_refused(self):
+        with self.assertRaises(ValueError):
+            Mount("/etc/cfg", host="/x", config_map="cfg")
+        with self.assertRaises(ValueError):
+            self.spec(omit_fs_group=True, fs_group=5)
+        with self.assertRaises(ValueError):
+            self.spec(add_caps=("setuid; rm",))
+
+    def test_shell_is_configurable_for_images_without_bash(self):
+        sb = self.open(config=dict(self.cfg, agent_sandbox_shell="sh"))
+        sb.execute("true")
+        execs = [c["args"][c["args"].index("--") + 1:] for c in self.calls() if c["args"][0] == "exec"]
+        self.assertTrue(execs)
+        self.assertTrue(all(a[0] != "bash" for a in execs), [a[:2] for a in execs])
+        self.assertIn(["sh", "-c"], [a[:2] for a in execs])
 
 
 if __name__ == "__main__":
