@@ -242,45 +242,54 @@ def claim_override_poc(k, ns, a):
                                     "env": [{"name": "FROM", "value": "template"}]}]}}}}
     if not a.runtime_class:
         template["spec"]["podTemplate"]["spec"].pop("runtimeClassName")
-    k("apply", "-f", "-", input=json.dumps(template))
+    pool = {"apiVersion": api, "kind": "SandboxWarmPool", "metadata": {"name": "canary-pool", "namespace": ns},
+            "spec": {"replicas": 1, "sandboxTemplateRef": {"name": "canary-tpl"}}}
+    k("apply", "-f", "-", input=json.dumps(template) + "\n---\n" + json.dumps(pool))
     wanted = {"image": "registry.invalid/other:1", "memory": "333Mi", "env": "claim"}
-    claim = {"apiVersion": api, "kind": "SandboxClaim",
-             "metadata": {"name": "canary-claim", "namespace": ns},
-             "spec": {"sandboxTemplateRef": {"name": "canary-tpl"}}}
-    # try every override-looking field the served schema offers; the API server prunes or rejects the rest
-    attempted = {}
-    for field in ("podTemplate", "overrides", "env", "resources", "image", "containers"):
-        if field in claim_props:
-            attempted[field] = True
-    claim["spec"].update({"env": [{"name": "FROM", "value": wanted["env"]}]} if "env" in claim_props else {})
     env_schema = version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"].get("env", {})
     item = env_schema.get("items", {}).get("properties", {})
+    env_entry = {"name": "FROM", "value": wanted["env"]}
     if "containerName" in item:  # v1beta1: per-container env entries
-        claim["spec"]["env"] = [{"containerName": "main", "name": "FROM", "value": wanted["env"]}]
+        env_entry["containerName"] = "main"
+    # The claim schema has no image/resources/podTemplate field: only env and metadata can differ per claim.
+    claim = {"apiVersion": api, "kind": "SandboxClaim", "metadata": {"name": "canary-claim", "namespace": ns},
+             "spec": {"warmPoolRef": {"name": "canary-pool"}, "env": [env_entry],
+                      "additionalPodMetadata": {"labels": {"canary/per-claim": "yes"}}}}
+    attempted = ["env", "additionalPodMetadata.labels"]
+    probe = json.loads(json.dumps(claim))
+    probe["metadata"]["name"] = "canary-claim-image"
+    probe["spec"]["image"] = wanted["image"]
+    r_img = k("apply", "--dry-run=server", "-f", "-", input=json.dumps(probe), check=False)
+    image_field = "accepted" if r_img.returncode == 0 else r_img.stderr.strip()[:200]
     r = k("apply", "-f", "-", input=json.dumps(claim), check=False)
     accepted = r.returncode == 0
     apply_error = r.stderr.strip()[:300]
-    stored = json.loads(k("-n", ns, "get", "sandboxclaim", "canary-claim", "-o", "json", check=False).stdout or "{}")
     pod = {}
-    for _ in range(90):
-        pods = json.loads(k("-n", ns, "get", "pods", "-o", "json").stdout)["items"]
-        if pods:
-            pod = pods[0]
-            break
+    sandbox_name = ""
+    for _ in range(120):
+        c = json.loads(k("-n", ns, "get", "sandboxclaim", "canary-claim", "-o", "json", check=False).stdout or "{}")
+        sandbox_name = (c.get("status", {}).get("sandbox") or {}).get("name", "") or (c.get("status", {}).get("sandbox") or {}).get("Name", "")
+        if sandbox_name:
+            got = k("-n", ns, "get", "pod", sandbox_name, "-o", "json", check=False)
+            if got.returncode == 0:
+                pod = json.loads(got.stdout)
+                break
         time.sleep(1)
     c0 = (pod.get("spec", {}).get("containers") or [{}])[0]
     env = {e["name"]: e.get("value") for e in c0.get("env", [])}
     found = {"image": c0.get("image"), "memory": c0.get("resources", {}).get("requests", {}).get("memory"),
-             "env.FROM": env.get("FROM")}
+             "env.FROM": env.get("FROM"), "label": pod.get("metadata", {}).get("labels", {}).get("canary/per-claim"),
+             "from_warm_pool": bool(pod)}
     k("-n", ns, "delete", "sandboxclaim", "canary-claim", "--wait=false", check=False)
     overridable = {"image": found["image"] == wanted["image"], "resources": found["memory"] == wanted["memory"],
-                   "env": found["env.FROM"] == wanted["env"]}
+                   "env": found["env.FROM"] == wanted["env"], "labels": found["label"] == "yes"}
     return {"controller": controller, "api": api, "claim_spec_fields": claim_props, "override_fields_tried": sorted(attempted),
             "claim_accepted": accepted, "apply_error": apply_error, "env_item_fields": sorted(item),
-            "stored_spec": stored.get("spec"), "pod_got": found,
+            "image_field_on_claim": image_field, "sandbox": sandbox_name, "pod_got": found,
             "overridable": overridable,
-            "verdict": ("per-claim spec is NOT expressible (only the template decides image/resources)"
-                        if not any(overridable.values()) else "some per-claim overrides work: see overridable")}
+            "verdict": ("image and resources come only from the template: per-run specs need one template "
+                        "(and pool) per spec" if not (overridable["image"] or overridable["resources"])
+                        else "image/resources overridable per claim: see overridable")}
 
 
 if __name__ == "__main__":
