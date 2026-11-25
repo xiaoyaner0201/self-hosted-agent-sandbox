@@ -235,7 +235,9 @@ def claim_override_poc(k, ns, a):
                 controller = c["image"].rsplit("/", 1)[-1]
     template = {"apiVersion": api, "kind": "SandboxTemplate",
                 "metadata": {"name": "canary-tpl", "namespace": ns},
-                "spec": {"podTemplate": {"spec": {
+                # the most permissive policy the template offers: per-claim env may add and override
+                "spec": {"envVarsInjectionPolicy": "Overrides", "networkPolicyManagement": "Unmanaged",
+                         "podTemplate": {"spec": {
                     "runtimeClassName": a.runtime_class or None,
                     "containers": [{"name": "main", "image": a.image, "command": ["sleep", "infinity"],
                                     "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}},
