@@ -27,7 +27,7 @@ sbx_root = tmp / 'sbx'           # the sandbox's filesystem
 host_ws = tmp / 'host' / 'workspaces'
 task = host_ws / 'ws-1' / 'ai-1-abc' / 'workdir'
 task.mkdir(parents=True)
-(sbx_root / 'tmp').mkdir(parents=True)
+(sbx_root / 'tmp').mkdir(parents=True); (sbx_root / 'root').mkdir()  # PORTED: the fake sandbox HOME (a host ~/.gitconfig is pushed there)
 
 # Fake kubectl: `kubectl ... exec [-i] POD -c main -- argv...` runs argv with every absolute path
 # argument re-rooted under sbx_root (cwd too). Everything else (claims) is answered from a stub.

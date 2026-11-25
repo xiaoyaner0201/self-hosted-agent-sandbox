@@ -129,7 +129,7 @@ sbx_root = tmp / 'sbx'
 host = tmp / 'host'
 task = host / 'workspaces' / 'ws-1' / 'ai-1-abc' / 'workdir'
 task.mkdir(parents=True)
-(sbx_root / 'tmp').mkdir(parents=True)
+(sbx_root / 'tmp').mkdir(parents=True); (sbx_root / 'root').mkdir()  # PORTED: the fake sandbox HOME (a host ~/.gitconfig is pushed there)
 flags = tmp / 'flags'; flags.mkdir()
 xlog = tmp / 'exec.log'
 
