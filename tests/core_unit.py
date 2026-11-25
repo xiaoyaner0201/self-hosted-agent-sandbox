@@ -183,6 +183,21 @@ def fake_run(argv, input=None, **k):
 s9 = m.Sandbox.__new__(m.Sandbox); s9._exec_argv = lambda *a, **k: ["true"]
 real_run = m.subprocess.run
 m.subprocess.run = lambda argv, *a, **k: fake_run(argv, **k) if argv == ["true"] else real_run(argv, *a, **k)
+# The push streams the tar into the exec's stdin (never builds it in memory): capture that stream too.
+class _StreamCapture:
+    def __init__(self, argv, **k):
+        self.buf = io.BytesIO(); self.stdin = self; self.returncode = 0; self._argv = argv
+    def write(self, b):
+        return self.buf.write(b)
+    def flush(self):
+        pass
+    def close(self):
+        if self.buf is not None:
+            fake_run(self._argv, input=self.buf.getvalue()); self.buf = None
+    def wait(self, timeout=None):
+        return 0
+real_popen = m.subprocess.Popen
+m.subprocess.Popen = lambda argv, *a, **k: _StreamCapture(argv, **k) if argv == ["true"] else real_popen(argv, *a, **k)
 try:
     gcfg, app = os.path.join(repo, ".git", "config"), os.path.join(repo, "app.cfg")
     wt = os.path.join(repo, ".git", "config.worktree")
@@ -202,6 +217,7 @@ try:
     s9._tar_push([(broken, broken)])
 finally:
     m.subprocess.run = real_run
+    m.subprocess.Popen = real_popen
 assert pushed[bad] == "", pushed[bad]
 assert pushed[broken] == "", pushed[broken]
 wcfg = pushed[wt]

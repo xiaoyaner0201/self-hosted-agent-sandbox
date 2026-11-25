@@ -170,7 +170,9 @@ class PodDriverTests(unittest.TestCase):
         p = subprocess.Popen(["bash", "-c", f"exec -a {marker} sleep 30"])
         self.addCleanup(lambda: p.poll() is None and p.kill())
         time.sleep(0.3)
-        self.assertTrue(sb.signal("TERM", marker))
+        # "[s]bx-..." matches the sleeper but not a command line that contains the pattern itself
+        # (here the fake kubectl runs on this host; a real exec runs only inside the sandbox).
+        self.assertTrue(sb.signal("TERM", "[" + marker[0] + "]" + marker[1:]))
         self.assertEqual(p.wait(timeout=10), -signal.SIGTERM)
         with self.assertRaises(ValueError):
             sb.signal("TERM; rm -rf /")
