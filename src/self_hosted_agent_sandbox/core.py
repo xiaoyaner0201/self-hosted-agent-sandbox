@@ -96,6 +96,14 @@ PULL_SPOOL_DIR = os.environ.get("AGENT_SANDBOX_PULL_SPOOL_DIR", "")
 _SPOOL_RESERVE = 512 * _MiB  # free disk left alone (the spool and the written files both need room)
 
 
+class Queued(RuntimeError):
+    """The sandbox is waiting for quota or node room; nothing ran. ``waited`` = seconds this call waited."""
+
+    def __init__(self, waited: float, why: str):
+        super().__init__(f"agent-sandbox: queued ({why}); waited {waited:.0f}s")
+        self.waited, self.why = waited, why
+
+
 class PullBackError(RuntimeError):
     """Pull-back failed and was not acknowledged; retry with :meth:`Sandbox.pull` on the same instance.
 
@@ -720,6 +728,114 @@ class Sandbox:
             time.sleep(float(kill_after))
             send("KILL")
         return ok
+
+    # ---- hibernation (kubernetes driver; agent-sandbox Sandbox spec.operatingMode) ------------------
+    def suspend(self, *, timeout: float = 20) -> bool:
+        """Give back the sandbox's CPU and memory, keep its disks: patch the claim's Sandbox to
+        ``operatingMode: Suspended`` (the Pod is deleted; volumeClaimTemplates PVCs stay bound).
+
+        Receives pending edits first (a suspended Pod cannot be pulled from). Only the kubernetes driver;
+        needs ``patch`` on ``sandboxes``. Who decides *when* (idle detection, locks with other processes)
+        is the caller's. False when unsupported or refused. :meth:`resume` (or the next command, which
+        calls it) brings it back."""
+        if self._drv.name != "kubernetes" or not self._pod:
+            return False
+        if self._code_dirs and not getattr(self, "_sync_none", False):
+            self._pull_code()
+        r = self._run_k("patch", "sandbox", self._pod, "--type", "merge", "-p",
+                        json.dumps({"spec": {"operatingMode": "Suspended"}}), timeout=timeout)
+        if r.returncode != 0:
+            logger.warning("agent-sandbox: suspend %s refused: %s", self._pod, r.stderr.strip()[:200])
+            return False
+        self._suspended = True
+        return True
+
+    def resume(self, *, wait: float = 300, poll: float = 0.5) -> float | None:
+        """Make a suspended Sandbox run again and wait until it accepts exec. Returns None when it was
+        running all along, else the seconds waited. Raises :class:`Queued` when not ready within ``wait``
+        (the Sandbox stays Running/queued: call again to keep its place, e.g. behind a Kueue gate).
+
+        After a resume the Pod is new: ``/tmp`` is empty and every process is gone. The SDK's state
+        (env file, pull-back mark) is rebuilt and code dirs a disk no longer has are pushed again."""
+        if self._drv.name != "kubernetes" or not self._pod:
+            return None
+        t0 = time.monotonic()
+        deadline = t0 + wait
+        why, patched = "starting", False
+
+        def left():
+            now = time.monotonic()
+            if now >= deadline:
+                raise Queued(now - t0, why)
+            return deadline - now
+
+        r = self._run_k("get", "sandbox", self._pod, "-o", "json", timeout=min(20, wait))
+        st = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+        if (st.get("spec", {}).get("operatingMode") or "Running") == "Running" and not getattr(self, "_suspended", False):
+            return None
+        while True:
+            try:
+                r = self._run_k("get", "sandbox", self._pod, "-o", "json", timeout=min(20, left()))
+                st = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+                mode = st.get("spec", {}).get("operatingMode") or "Running"
+                ready = any(c.get("type") == "Ready" and c.get("status") == "True"
+                            for c in st.get("status", {}).get("conditions", []))
+                if mode != "Running" and not patched:
+                    p = self._run_k("patch", "sandbox", self._pod, "--type", "merge", "-p",
+                                    json.dumps({"spec": {"operatingMode": "Running"}}), timeout=min(20, left()))
+                    if p.returncode != 0:
+                        raise RuntimeError(f"agent-sandbox: resuming {self._pod} failed: {p.stderr.strip()[:200]}")
+                    patched = True
+                    continue
+                if mode == "Running" and ready:
+                    why = "Pod Ready, waiting for exec"
+                    try:
+                        self._exec_simple("true", timeout=min(20, left()))
+                    except (RuntimeError, subprocess.TimeoutExpired):
+                        pass
+                    else:
+                        left()
+                        break
+                elif why == "starting":
+                    why = self._queue_reason(min(20, left()))
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(min(poll, left()))
+        self._suspended = False
+        self._after_resume()
+        return time.monotonic() - t0
+
+    def _queue_reason(self, timeout: float) -> str:
+        r = self._run_k("get", "pod", self._pod, "-o", "json", timeout=timeout)
+        if r.returncode != 0:
+            return "pod not created yet"
+        p = json.loads(r.stdout or "{}")
+        if any("kueue" in g.get("name", "") for g in p.get("spec", {}).get("schedulingGates", [])):
+            return "waiting in the sandbox queue for quota (Kueue)"
+        for c in p.get("status", {}).get("conditions", []):
+            if c.get("type") == "PodScheduled" and c.get("status") == "False":
+                return "waiting for free memory on a sandbox node"
+        return "starting"
+
+    def _after_resume(self) -> None:
+        """New Pod on the same disks: rebuild /tmp state; the mark gets "now" (every command ended with a
+        pull-back before the suspend); code dirs the disks no longer have are pushed again."""
+        self._exec_simple(f"mkdir -p {_STATE_DIR} && chmod 700 {_STATE_DIR} && : > {_ENV_FILE}")
+        self._env_digest = None
+        self._push_env(force=True)
+        dirs = [d for d in self._code_dirs if d and os.path.isdir(d)]
+        missing = []
+        if dirs:
+            script = 'for d in "$@"; do [ -d "$d" ] || printf "%s\\n" "$d"; done'
+            out = subprocess.run(self._exec_argv("bash", "-c", script, "_", *dirs), capture_output=True,
+                                 check=True, timeout=30).stdout.decode(errors="replace")
+            missing = [x for x in out.splitlines() if x]
+        if not getattr(self, "_sync_none", False):
+            self._exec_simple(f"touch {_MARK_FILE}")
+        if missing and self._file_sync is not None:
+            logger.info("agent-sandbox: resumed sandbox lacks %s (no persistent disk?): pushing them again", missing)
+            self._file_sync.synced = {}
+            self._file_sync.sync(force=True)
 
     def resize(self, *, memory: str | None = None, limit_memory: str | None = None,
                cpu: str | None = None) -> bool:
