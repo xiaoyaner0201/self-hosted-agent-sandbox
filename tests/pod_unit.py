@@ -360,6 +360,39 @@ class PodDriverTests(unittest.TestCase):
         self.assertEqual(m["spec"]["volumes"], [{"name": "cfg", "configMap": {"name": "cfg"}}])
         self.assertEqual(c["volumeMounts"], [{"name": "cfg", "mountPath": "/etc/cfg", "readOnly": True}])
 
+    def test_image_mount_renders_an_image_volume_read_only(self):
+        ref = "registry.example/bundle@sha256:" + "a" * 64
+        s = self.spec(mounts=(Mount("/opt/pi/node_modules", image=ref, sub_path="opt/pi/node_modules", name="bundle"),
+                              Mount("/opt/pi-ext", image=ref, sub_path="opt/pi-ext", name="bundle-ext",
+                                    image_pull_policy="Never")))
+        m = pod_manifest(s, name="p", namespace="n", labels={})
+        self.assertEqual(m["spec"]["volumes"], [
+            {"name": "bundle", "image": {"reference": ref, "pullPolicy": "IfNotPresent"}},
+            {"name": "bundle-ext", "image": {"reference": ref, "pullPolicy": "Never"}}])
+        self.assertEqual(m["spec"]["containers"][0]["volumeMounts"], [
+            {"name": "bundle", "mountPath": "/opt/pi/node_modules", "readOnly": True, "subPath": "opt/pi/node_modules"},
+            {"name": "bundle-ext", "mountPath": "/opt/pi-ext", "readOnly": True, "subPath": "opt/pi-ext"}])
+
+    def test_image_mount_is_always_read_only_and_exclusive(self):
+        ref = "registry.example/bundle@sha256:" + "b" * 64
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, read_only=False)
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, host="/h")
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, config_map="c")
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, size_limit="1Gi")
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, sub_path="../etc")
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, sub_path="/abs")
+        with self.assertRaises(ValueError):
+            Mount("/x", image=ref, image_pull_policy="Sometimes")
+        with self.assertRaises(ValueError):
+            Mount("/x", sub_path="a")  # sub_path only with an image mount
+        self.assertTrue(Mount("/x", image=ref).read_only)
+
     def test_bad_extra_fields_refused(self):
         with self.assertRaises(ValueError):
             Mount("/etc/cfg", host="/x", config_map="cfg")

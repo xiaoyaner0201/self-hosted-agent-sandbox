@@ -40,6 +40,11 @@ Images that need more than the defaults (0.5.0rc2, all off by default): `allow_p
 `readiness_probe={...}` and `Mount("/etc/x", config_map="x", read_only=True)`; with `agent_sandbox_shell="sh"`
 the SDK's own scripts run under `sh` (busybox images). Example: a rootless BuildKit build sandbox.
 
+Image volumes (0.5.0rc4): `Mount("/opt/tool", image="registry/tool@sha256:…", sub_path="opt/tool")` mounts the
+files of another OCI image read-only (Kubernetes `ImageVolume`, >= 1.33; `image_pull_policy` IfNotPresent by
+default). Use it to ship a part that changes faster than the sandbox image (a plugin bundle, a toolchain) and pick
+its version per run. Works under gVisor.
+
 Environment: `env` names that look like credentials (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*PASSWORD*`) are refused
 unless listed in `secret_env`; `env_allow` restricts names further. Labels: `<prefix>owner|run|app|elastic|session`
 (`label_prefix`, default `agent-sandbox/`).
