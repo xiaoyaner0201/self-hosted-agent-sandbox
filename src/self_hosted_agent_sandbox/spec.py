@@ -47,9 +47,11 @@ class Mount:
     """One volume and its mount, in the order given.
 
     ``host`` set: a hostPath of ``host_type`` (Directory by default) at ``path``. ``config_map`` set: that
-    ConfigMap of the namespace (read-only is the caller's ``read_only``). Neither: an emptyDir
-    (``size_limit`` optional). ``read_only``: True/False write the ``readOnly`` key, None
-    (default) leaves it out (= read-write). ``name`` defaults to ``vol-<index>``.
+    ConfigMap of the namespace (read-only is the caller's ``read_only``). ``image`` set (0.5.0rc4): a
+    Kubernetes image volume (an OCI image's filesystem, ``ImageVolume`` feature, k8s >= 1.33), always
+    read-only, ``image_pull_policy`` IfNotPresent by default; ``sub_path`` mounts one directory of it.
+    None of them: an emptyDir (``size_limit`` optional). ``read_only``: True/False write the
+    ``readOnly`` key, None (default) leaves it out (= read-write). ``name`` defaults to ``vol-<index>``.
     """
     path: str
     host: str = ""
@@ -58,6 +60,9 @@ class Mount:
     name: str = ""
     size_limit: str = ""
     config_map: str = ""
+    image: str = ""
+    image_pull_policy: str = "IfNotPresent"
+    sub_path: str = ""
 
     @classmethod
     def empty_dir(cls, path: str, size_limit: str = "", *, name: str = "") -> "Mount":
@@ -74,6 +79,20 @@ class Mount:
             raise ValueError("size_limit applies to emptyDir mounts only")
         if self.host and self.config_map:
             raise ValueError("a mount is a hostPath or a ConfigMap, not both")
+        if self.image:
+            if self.host or self.config_map or self.size_limit:
+                raise ValueError("an image mount is not also a hostPath, ConfigMap or emptyDir")
+            if self.read_only is False:
+                raise ValueError("an image mount is always read-only")
+            if self.image_pull_policy not in ("IfNotPresent", "Never", "Always"):
+                raise ValueError(f"unknown image pull policy {self.image_pull_policy!r}")
+            object.__setattr__(self, "read_only", True)
+        if self.sub_path:
+            if not self.image:
+                raise ValueError("sub_path applies to image mounts only")
+            parts = self.sub_path.split("/")
+            if self.sub_path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+                raise ValueError(f"sub_path must be a relative path inside the image: {self.sub_path!r}")
 
 
 @dataclass(frozen=True)
@@ -190,11 +209,15 @@ def pod_manifest(spec: SandboxSpec, *, name: str, namespace: str, labels: dict,
             volumes.append({"name": vname, "hostPath": hp})
         elif m.config_map:
             volumes.append({"name": vname, "configMap": {"name": m.config_map}})
+        elif m.image:
+            volumes.append({"name": vname, "image": {"reference": m.image, "pullPolicy": m.image_pull_policy}})
         else:
             volumes.append({"name": vname, "emptyDir": {"sizeLimit": m.size_limit} if m.size_limit else {}})
         vm = {"name": vname, "mountPath": m.path}
         if m.read_only is not None:
             vm["readOnly"] = bool(m.read_only)
+        if m.sub_path:
+            vm["subPath"] = m.sub_path
         mounts.append(vm)
     uid, gid = int(spec.run_as[0]), int(spec.run_as[1])
     csc: dict = {"allowPrivilegeEscalation": bool(spec.allow_privilege_escalation),

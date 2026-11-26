@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0rc4 — prerelease (home use; not published)
+
+Additive; existing Pod JSON (and the golden samples) render unchanged.
+
+- `Mount(path, image=<ref>, sub_path=..., image_pull_policy=...)`: a Kubernetes image volume (`ImageVolume`,
+  Kubernetes >= 1.33): mount an OCI image's files read-only into the sandbox without rebuilding the sandbox
+  image. Always read-only; `sub_path` picks one directory of the image (relative, no `..`). Pin `image` by
+  digest if every run must see exactly the same files. Checked on k3s 1.37 + containerd 2.3 with gVisor (runsc).
+
 ## 0.5.0rc3 — prerelease (home use; not published)
 
 - Fix: the detached watchdog double-forks, so it is no longer a descendant of the owner. A supervisor
