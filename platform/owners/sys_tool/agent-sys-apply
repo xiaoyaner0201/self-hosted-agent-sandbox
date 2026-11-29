@@ -1,0 +1,59 @@
+#!/bin/sh
+# agent-sys-apply: the ONLY thing that ever runs as root for an Agent, in two places:
+#   card:    the host helper (ai-sbx-sys) runs it in the card's own gVisor sandbox via `runsc exec --user 0:0`.
+#            That root process has NO capabilities (CapEff 0, NoNewPrivs), so dpkg's chown/chgrp of package files
+#            fails with EPERM; dpkg-sbx preloads agent-eperm-ok.so, which turns exactly that EPERM into success
+#            (files stay root-owned, which is what the package wanted for root:root files anyway).
+#   rebuild: `RUN agent-sys-apply --build install <pkgs>` on top of the Agent's current image (normal root).
+# usage: agent-sys-apply [--build] install <pkg>...   -> last stdout line: JSON {"ok", "installed": {pkg: version}, ...}
+set -u
+# Start from a clean environment: this runs as root, the sandbox user controlled the Pod's env (loader/python paths).
+if [ "${AGENT_SYS_CLEAN:-}" != 1 ]; then
+  exec /usr/bin/env -i AGENT_SYS_CLEAN=1 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+    LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive /bin/sh "$0" "$@"
+fi
+BUILD=0
+[ "${1:-}" = "--build" ] && { BUILD=1; shift; }
+[ "${1:-}" = "install" ] || { echo "usage: agent-sys-apply [--build] install <pkg>..." >&2; exit 2; }
+shift
+[ $# -gt 0 ] || { echo "no packages" >&2; exit 2; }
+for p in "$@"; do
+  case "$p" in
+    -*|*/*|*' '*) echo "refused package name: $p" >&2; exit 2 ;;
+  esac
+  printf '%s' "$p" | grep -Eq '^[a-z0-9][a-z0-9+.-]{0,99}(=[A-Za-z0-9.+:~-]{1,64})?$' || { echo "refused package name: $p" >&2; exit 2; }
+done
+export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The mirror cache can stall on a cold big .deb (slow upstream, one 502); without these apt waited ~10 min
+# on one transfer. Inactivity timeout + retries make a stalled transfer retry instead of hanging the card.
+NET="-o Acquire::http::Timeout=45 -o Acquire::Retries=4"
+umask 022
+t0=$(date +%s)
+# Logs in a fresh root-owned dir: /tmp is the card's (the sandbox user can plant links there).
+W=$(mktemp -d /tmp/agent-sys.XXXXXXXX) || exit 1
+# Package lists: refresh when missing or older than an hour (a card's sandbox starts with none).
+lists=/var/lib/apt/lists
+if [ "$BUILD" = 1 ] || [ -z "$(find $lists -maxdepth 1 -name '*_Packages*' -mmin -60 2>/dev/null | head -1)" ]; then
+  apt-get $NET update -qq >"$W/update.log" 2>&1 || { tail -5 "$W/update.log" >&2; echo '{"ok":false,"error":"apt-get update failed"}'; exit 1; }
+fi
+apt-get $NET install -y -q --no-install-recommends "$@" >"$W/install.log" 2>&1
+rc=$?
+# (apt's own "chown to root:adm of /var/log/apt/term.log" warning is expected for the capability-less root)
+grep -E '^(E:|dpkg: error|W: )' "$W/install.log" | grep -v 'of file /var/log/apt/' | head -20 >&2
+audit=$(dpkg --audit 2>&1 | head -5)
+names=""
+for p in "$@"; do names="$names ${p%%=*}"; done
+inst=$(dpkg-query -W -f '${Package}\t${Version}\t${db:Status-Abbrev}\n' $names 2>/dev/null)
+[ "$BUILD" = 1 ] && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /tmp/agent-sys-*.log
+python3 - "$rc" "$(( $(date +%s) - t0 ))" "$inst" "$audit" <<'PY'
+import json, sys
+rc, secs, inst, audit = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+got = {}
+for line in inst.splitlines():
+    p = line.split("\t")
+    if len(p) == 3 and p[2].startswith("ii"):
+        got[p[0]] = p[1]
+print(json.dumps({"ok": rc == 0 and not audit.strip(), "rc": rc, "installed": got, "audit": audit.strip()[:400], "secs": secs}))
+PY
+rm -rf "$W"
+[ $rc -eq 0 ] && [ -z "$audit" ]

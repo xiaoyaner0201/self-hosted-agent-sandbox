@@ -1,0 +1,168 @@
+"""What a sandbox may do on the Git forge through the egress gateway's /git/ route.
+
+The Agent's own forge token decides WHICH repositories it can touch (the forge checks that). This table decides WHAT it
+may do there, because a collaborator token can also merge, tag, publish releases and edit files through the API:
+
+  git fetch / clone              allowed
+  git push                       only refs/heads/<branch>; no tags, no deletes, not to a protected branch
+                                 (main / master / develop / dev / release/* / hotfix/* by default)
+  REST GET                       allowed (except /admin)
+  REST writes                    open a PR, edit its title/body, comment on a PR or issue, submit a review
+  everything else                403: merge (the home merge queue does that), tags, releases, file writes through the
+                                 API, branch create/delete, settings, hooks, keys, collaborators, statuses, DELETE
+
+SANDBOX_GIT_POLICY=off turns the table off (the token's own permissions only). SANDBOX_GIT_PROTECTED is a
+comma-separated list of extra protected branch patterns (fnmatch).
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+
+ZERO = "0" * 40
+GIT_PATH = re.compile(r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(\.git)?/(info/refs|git-upload-pack|git-receive-pack)$")
+REPO = r"/api/v1/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+API_WRITES = [
+    ("POST", re.compile(rf"^{REPO}/pulls$"), None),
+    ("PATCH", re.compile(rf"^{REPO}/pulls/[1-9][0-9]*$"), {"title", "body"}),
+    ("POST", re.compile(rf"^{REPO}/issues/[1-9][0-9]*/comments$"), None),
+    ("POST", re.compile(rf"^{REPO}/pulls/[1-9][0-9]*/reviews$"), None),
+]
+DEFAULT_PROTECTED = ("main", "master", "develop", "dev", "release/*", "hotfix/*")
+
+
+def enabled() -> bool:
+    return os.environ.get("SANDBOX_GIT_POLICY", "strict").lower() not in ("off", "0", "false")
+
+
+def protected_patterns() -> tuple[str, ...]:
+    extra = [x.strip() for x in os.environ.get("SANDBOX_GIT_PROTECTED", "").split(",") if x.strip()]
+    return DEFAULT_PROTECTED + tuple(extra)
+
+
+def is_push(method: str, rest: str) -> bool:
+    return method == "POST" and rest.split("?", 1)[0].endswith("/git-receive-pack")
+
+
+def request_reason(method: str, rest: str, body: dict | None = None) -> str | None:
+    """Denial code for a /git/ request (path after the agent segment), or None when allowed. Push commands are
+    checked separately (push_reason) once their pkt-lines have been read."""
+    path, _, query = rest.partition("?")
+    if ".." in path or "//" in path or "%" in path:
+        return "path"
+    if GIT_PATH.match(path):
+        if path.endswith("/info/refs"):
+            return None if method in ("GET", "HEAD") and query.startswith("service=git-") else "git_method"
+        return None if method == "POST" else "git_method"
+    if not path.startswith("/api/v1/"):
+        return "not_api"
+    if path.startswith("/api/v1/admin"):
+        return "admin"
+    if method in ("GET", "HEAD"):
+        return None
+    for m, rx, keys in API_WRITES:
+        if method == m and rx.match(path):
+            if keys is not None and not (isinstance(body, dict) and set(body) <= keys):
+                return "payload"
+            return None
+    if re.search(r"/pulls/[0-9]+/merge$", path):
+        return "merge_via_queue"
+    if "/releases" in path or "/tags" in path:
+        return "release_or_tag"
+    return "write_not_allowed"
+
+
+def parse_receive_commands(buf: bytes) -> tuple[list[tuple[str, str, str]] | None, int]:
+    """Parse the pkt-line command list at the start of a git-receive-pack request.
+
+    Returns (commands, consumed) once the flush packet has been seen, (None, 0) when more bytes are needed.
+    Raises ValueError on anything that is not a plain command list (push certificates, garbage)."""
+    pos, cmds = 0, []
+    while True:
+        if len(buf) < pos + 4:
+            return None, 0
+        try:
+            n = int(buf[pos:pos + 4], 16)
+        except ValueError as exc:
+            raise ValueError("pkt-line length") from exc
+        if n == 0:
+            return cmds, pos + 4
+        if n < 4:
+            raise ValueError("pkt-line length")
+        if len(buf) < pos + n:
+            return None, 0
+        line = buf[pos + 4:pos + n].split(b"\0", 1)[0].rstrip(b"\n").decode("utf-8", "replace")
+        pos += n
+        if line.startswith("shallow "):
+            continue
+        parts = line.split(" ")
+        if len(parts) != 3 or not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", p) for p in parts[:2]):
+            raise ValueError("not a ref update")
+        cmds.append((parts[0], parts[1], parts[2]))
+
+
+def push_reason(cmds: list[tuple[str, str, str]]) -> str | None:
+    if not cmds:
+        return "empty_push"
+    pats = protected_patterns()
+    for old, new, ref in cmds:
+        if ref.startswith("refs/for/"):
+            return "agit_pr"
+        if not ref.startswith("refs/heads/"):
+            return "tag_or_other_ref"
+        if set(new) == {"0"}:
+            return "delete"
+        branch = ref[len("refs/heads/"):]
+        if any(fnmatch.fnmatchcase(branch, p) for p in pats):
+            return "protected_branch"
+    return None
+
+
+REFUSAL_TEXT = {
+    "protected_branch": "protected branch: push a feature branch and open a pull request",
+    "tag_or_other_ref": "tags and non-branch refs are made by the release pipeline, not from the sandbox",
+    # AGit-style `git push origin HEAD:refs/for/<base>`: say how pull requests are opened here
+    "agit_pr": "refs/for/* is not used here: push a feature branch, then open a pull request",
+    "delete": "deleting remote branches is not allowed from the sandbox",
+    "empty_push": "empty push",
+    "push_parse": "push request could not be read",
+}
+
+
+def first_caps(buf: bytes) -> set[str]:
+    """Capabilities the client sent after NUL on its first ref-update line (report-status, side-band-64k, ...)."""
+    try:
+        n = int(buf[:4], 16)
+    except ValueError:
+        return set()
+    line = buf[4:n]
+    if b"\0" not in line:
+        return set()
+    return set(line.split(b"\0", 1)[1].decode("utf-8", "replace").strip().split())
+
+
+def _pkt(data: bytes) -> bytes:
+    return b"%04x" % (len(data) + 4) + data
+
+
+def refusal_text(why: str, overrides: dict | None = None) -> str:
+    """The text for a refusal reason; ``overrides`` (the gateway adapter's ``git_refusal_text``) wins."""
+    return (overrides or {}).get(why) or REFUSAL_TEXT.get(why, why)
+
+
+def refusal_report(head: bytes, cmds: list[tuple[str, str, str]] | None, why: str,
+                   who: str = "sandbox-gateway", overrides: dict | None = None) -> bytes | None:
+    """A receive-pack result that refuses every ref with the reason, so git prints
+    ``! [remote rejected] main -> main (<who>: protected branch: ...)`` (``who``: the gateway's name) instead of a bare HTTP error (git does
+    not show the body of a non-200 reply). None when the client did not ask for report-status (then a plain 403)."""
+    caps = first_caps(head)
+    if not cmds or not ({"report-status", "report-status-v2"} & caps):
+        return None
+    text = f"{who}: " + refusal_text(why, overrides)
+    inner = _pkt(b"unpack ok\n") + b"".join(_pkt(f"ng {ref} {text}\n".encode()) for _o, _n, ref in cmds) + b"0000"
+    if "side-band-64k" in caps or "side-band" in caps:
+        size = 65515 if "side-band-64k" in caps else 995
+        out = b"".join(_pkt(b"\x01" + inner[i:i + size]) for i in range(0, len(inner), size))
+        return out + b"0000"
+    return inner

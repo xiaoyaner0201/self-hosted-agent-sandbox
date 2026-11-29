@@ -1,0 +1,3 @@
+#!/bin/sh
+# `apt-get install` becomes a recorded root install for this Agent (agent-env sys install).
+exec /usr/bin/python3 /opt/agent-env/bin/agent-env wrap-apt apt-get -- "$@"
