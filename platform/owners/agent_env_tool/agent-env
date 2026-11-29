@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""agent-env: per-owner persistent environment inside a sandbox.
+
+/agent/env is one hostPath directory per Agent, mounted read-write into every sandbox of that Agent, including two
+cards running at the same time. Under gVisor flock()/fcntl() locks only hold inside one sandbox (gVisor syscall table:
+"Locks are held within the sandbox only"; measured: pod B takes a lock pod A holds), so the package managers' own
+locks do not protect two cards from each other. Measured without a lock: concurrent `go install` broke 3/3 rounds and
+`npm i -g` 1/3. O_CREAT|O_EXCL *is* atomic across sandboxes (measured), so writes to the shared prefixes take a lease
+lock built on it: an owner file refreshed by a heartbeat, broken when older than AGENT_ENV_LOCK_STALE seconds.
+
+The shims in /opt/agent-env/shims call `agent-env wrap <tool> -- args`: read-only subcommands run unlocked, the ones
+that write the shared prefix (pip install, npm i -g, go install, ...) run under the tool's lease.
+
+Usage:
+  agent-env wrap <tool> -- <args...>    shim entry point (pip pip3 uv npm pnpm go cargo)
+  agent-env lock <name> -- <cmd...>     run any command under lease <name> (use it for your own shared writes)
+  agent-env install-go [version]        Go SDK from the GOPROXY into /agent/env/go/sdk/<ver> (+ current link)
+  agent-env apt <pkg...>                system tools in user space: apt-get download + dpkg -x into /agent/env/sys
+  agent-env sys install <pkg...>        root install of Debian packages into THIS sandbox (usable at once), recorded in
+                                        the Agent's package list; later cards start from an image that has them. `apt-get install` / `apt install` / `sudo apt-get install`
+                                        do the same. Only when the scheduler enabled it for this Agent (AGENT_SYS_ROOT=1)
+  agent-env sys list                    the Agent's package list as the scheduler recorded it
+  agent-env jdk <8|17|21> [--default]   Temurin JDK into /agent/env/jdk/<N> (several versions side by side); the first
+                                        one (or --default) becomes /agent/env/jdk/current = JAVA_HOME
+  agent-env maven [3.9.9|3.6.3]         Maven into /agent/env/maven/<ver> (+ current), mirror = home maven2 cache
+  agent-env gradle [8.14.3]             Gradle into /agent/env/gradle/<ver> (+ current)
+  agent-env use jdk <N>                 print `export JAVA_HOME=... PATH=...` for this shell only (eval "$(...)")
+  agent-env info                        layout, usage, held locks
+  agent-env repo-config                 sandbox start: install the platform's private-registry client config
+                                        ($SANDBOX_REPO_DIR: Maven settings, npm config; key = this run's key) as
+                                        ~/.m2/settings.xml and ~/.npmrc unless the user has their own
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+
+ENV = os.environ.get("AGENT_ENV_DIR", "/agent/env")
+SHIMS = os.environ.get("AGENT_ENV_SHIMS", "/opt/agent-env/shims")
+LOCKS = os.path.join(ENV, ".locks")
+STALE = float(os.environ.get("AGENT_ENV_LOCK_STALE", "120"))
+BEAT = max(0.5, STALE / 6)
+WAIT = float(os.environ.get("AGENT_ENV_LOCK_WAIT", "1800"))
+LOG = os.path.join(ENV, ".log", "env.jsonl")
+VENV = os.path.join(ENV, "venv")
+GO_DEFAULT = os.environ.get("AGENT_ENV_GO_DEFAULT", "1.27.4")
+# The dependency cache base URL (the sandbox image sets SANDBOX_PKG_CACHE; AGENT_ENV_PKG_CACHE is the older name).
+PKG_CACHE = (os.environ.get("SANDBOX_PKG_CACHE") or os.environ.get("AGENT_ENV_PKG_CACHE") or "").rstrip("/")
+# Which variables of this sandbox carry the egress gateway URL, the run key and the run id: the
+# sandbox image says so in NAMES_FILE (one NAME=VAR1,VAR2 per line, first non-empty wins); without the file the
+# generic SANDBOX_GATEWAY_URL / SANDBOX_RUN_KEY / SANDBOX_RUN_ID. The tool itself names no caller's variables.
+NAMES_FILE = os.environ.get("AGENT_ENV_NAMES_FILE", "/opt/agent-env/env-names")
+DEFAULT_NAMES = {"gateway_url": ["SANDBOX_GATEWAY_URL"], "run_key": ["SANDBOX_RUN_KEY"], "run_id": ["SANDBOX_RUN_ID"]}
+
+
+def _names() -> dict:
+    names = {k: list(v) for k, v in DEFAULT_NAMES.items()}
+    try:
+        for line in open(NAMES_FILE):
+            k, _, v = line.strip().partition("=")
+            if k in names and v:
+                names[k] = [x.strip() for x in v.split(",") if x.strip()] + names[k]
+    except OSError:
+        pass
+    return names
+
+
+def _env_of(what: str) -> str:
+    for var in _names()[what]:
+        if os.environ.get(var):
+            return os.environ[var]
+    return ""
+
+# Subcommands that write the shared prefix. Everything else (list, show, run, build, --version) runs unlocked.
+MUTATING = {
+    "pip": {"install", "uninstall"},
+    "uv": {"install", "uninstall", "sync", "add", "remove", "venv"},
+    "npm": {"install", "i", "in", "add", "isntall", "uninstall", "remove", "rm", "r", "un", "unlink", "update", "up",
+            "upgrade", "link", "ln", "ci"},
+    "pnpm": {"add", "install", "i", "remove", "rm", "uninstall", "update", "up", "link"},
+    "go": {"install", "get"},
+    "cargo": {"install", "uninstall"},
+}
+LOCK_OF = {"pip": "python", "uv": "python", "npm": "node-global", "pnpm": "node-global", "go": "go", "cargo": "cargo"}
+ALIASES = {"pip3": "pip"}
+
+
+def _log(ev: str, **kw) -> None:
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"t": round(time.time(), 3), "ev": ev, "pod": socket.gethostname(),
+                                "task": _env_of("run_id"), **kw}) + "\n")
+    except OSError:
+        pass
+
+
+def env_writable() -> bool:
+    return os.path.isdir(ENV) and os.access(ENV, os.W_OK) and not os.path.exists(os.path.join(ENV, ".readonly"))
+
+
+class Lease:
+    """Cross-sandbox mutual exclusion on the shared volume: O_EXCL create + heartbeat mtime + stale break."""
+
+    def __init__(self, name: str, root: str = ""):
+        self.dir = root or LOCKS
+        os.makedirs(self.dir, exist_ok=True)
+        self.path = os.path.join(self.dir, name + ".lock")
+        self.me = f"{socket.gethostname()}:{os.getpid()}:{time.time_ns()}"
+        self._stop = threading.Event()
+
+    def owner(self):
+        try:
+            with open(self.path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def acquire(self, wait: float = WAIT, stale: float = STALE) -> float:
+        t0 = time.time()
+        announced = False
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                with os.fdopen(fd, "w") as f:
+                    json.dump({"owner": self.me, "since": time.time(), "task": _env_of("run_id")}, f)
+                break
+            except FileExistsError:
+                try:
+                    age = time.time() - os.stat(self.path).st_mtime
+                except FileNotFoundError:
+                    continue
+                if age > stale:
+                    # The holder stopped heartbeating (its sandbox died). rename() is atomic: one breaker wins.
+                    tomb = f"{self.path}.stale.{self.me.replace(':', '_')}"
+                    try:
+                        prev = self.owner()
+                        os.rename(self.path, tomb)
+                        os.unlink(tomb)
+                        _log("lock_break_stale", lock=os.path.basename(self.path), age=round(age, 1), prev=prev)
+                    except OSError:
+                        pass
+                    continue
+                if not announced:
+                    o = self.owner() or {}
+                    sys.stderr.write(f"[agent-env] waiting for {os.path.basename(self.path)} "
+                                     f"(held by {o.get('owner', '?')}, task {o.get('task', '?')})\n")
+                    announced = True
+                if time.time() - t0 > wait:
+                    raise TimeoutError(f"lock {self.path} not acquired in {wait}s")
+                time.sleep(0.2)
+        threading.Thread(target=self._beat, daemon=True).start()
+        return time.time() - t0
+
+    def _beat(self):
+        while not self._stop.wait(BEAT):
+            try:
+                os.utime(self.path)
+            except OSError:
+                return
+
+    def release(self):
+        self._stop.set()
+        o = self.owner()
+        if o and o.get("owner") == self.me:
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def run_locked(name: str, cmd: list[str]) -> int:
+    held = os.environ.get("AGENT_ENV_HELD", "").split(",")
+    if name in held:
+        # Re-entrant: a locked install whose own scripts call the tool again (npm lifecycle, pip build backends).
+        return subprocess.call(cmd)
+    os.environ["AGENT_ENV_HELD"] = ",".join([h for h in held if h] + [name])
+    lease = Lease(name)
+    waited = lease.acquire()
+    t0 = time.time()
+    try:
+        rc = subprocess.call(cmd)
+    finally:
+        lease.release()
+    _log("locked_run", lock=name, cmd=[os.path.basename(cmd[0])] + cmd[1:6], waited=round(waited, 2),
+         secs=round(time.time() - t0, 2), rc=rc)
+    return rc
+
+
+def is_mutating(tool: str, args: list[str]) -> bool:
+    tool = ALIASES.get(tool, tool)
+    words = [a for a in args if not a.startswith("-")]
+    if tool in ("npm", "pnpm"):
+        # Only global installs touch the shared prefix; project installs live in the card's own directory, and the
+        # npm/pnpm caches are content-addressed with atomic renames (safe to share).
+        glob = any(a in ("-g", "--global", "--location=global") for a in args)
+        return glob and bool(words) and words[0] in MUTATING[tool]
+    if tool == "uv":
+        # uv pip install / uv tool install / uv venv: the first two words carry the verb
+        return any(w in MUTATING["uv"] for w in words[:2])
+    return bool(words) and words[0] in MUTATING.get(tool, set())
+
+
+def find_real(tool: str) -> str | None:
+    shims = os.path.realpath(SHIMS)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or os.path.realpath(d) == shims:
+            continue
+        p = os.path.join(d, tool)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _venv_ok() -> bool:
+    """pip and the python3 link both there. A venv whose python3 was quarantined by the old one-hop guard has
+    pip but no python3; `uv venv` over it restores the links and keeps site-packages."""
+    b = os.path.join(VENV, "bin")
+    return os.path.isfile(os.path.join(b, "pip")) and os.path.exists(os.path.join(b, "python3"))
+
+
+def ensure_venv() -> None:
+    """pip lives in the Agent's persistent venv (the image ships no pip). Create it once, under the python lease."""
+    if _venv_ok():
+        return
+    with Lease("python"):
+        if _venv_ok():
+            return
+        uv = find_real("uv") or "/opt/agent-env/bin/uv"
+        sys.stderr.write(f"[agent-env] creating the Agent's persistent Python venv at {VENV} (once)\n")
+        t0 = time.time()
+        repair = os.path.isdir(VENV)
+        subprocess.run([uv, "venv", "-q", "--seed", "--python", "/usr/bin/python3", *(["--allow-existing"] if repair else []), VENV],
+                       check=True)
+        _log("venv_repaired" if repair else "venv_created", secs=round(time.time() - t0, 2))
+
+
+def cmd_wrap(tool: str, args: list[str]) -> int:
+    base = ALIASES.get(tool, tool)
+    writable = env_writable()
+    if base == "pip" and writable:
+        ensure_venv()
+    if base == "go" and not find_real("go") and writable:
+        sys.stderr.write(f"[agent-env] no Go toolchain yet; installing Go {GO_DEFAULT} into the Agent env (once)\n")
+        install_go(GO_DEFAULT)
+    real = find_real(tool) or find_real(base)
+    if not real:
+        sys.stderr.write(f"[agent-env] {tool}: not installed in this sandbox. See `agent-env` for user-space installs.\n")
+        return 127
+    if not writable or not is_mutating(base, args):
+        os.execv(real, [real] + args)
+    return run_locked(LOCK_OF[base], [real] + args)
+
+
+def install_go(ver: str) -> int:
+    import urllib.request
+    ver = ver.removeprefix("go")
+    sdk = os.path.join(ENV, "go", "sdk")
+    dest = os.path.join(sdk, "go" + ver)
+    os.makedirs(sdk, exist_ok=True)
+    with Lease("go-sdk"):
+        if not os.path.isfile(os.path.join(dest, "bin", "go")):
+            proxy = os.environ.get("AGENT_ENV_GOPROXY") or os.environ.get("GOPROXY", "").split(",")[-1]
+            proxy = (proxy if proxy.startswith("http") else (PKG_CACHE + "/go" if PKG_CACHE else "")).rstrip("/")
+            if not proxy:
+                raise SystemExit("agent-env: no GOPROXY and no SANDBOX_PKG_CACHE: cannot download the Go SDK")
+            url = f"{proxy}/golang.org/toolchain/@v/v0.0.1-go{ver}.linux-amd64.zip"
+            tmp = os.path.join(sdk, f".tmp-{socket.gethostname()}-{os.getpid()}")
+            os.makedirs(tmp, exist_ok=True)
+            zp = os.path.join(tmp, "tc.zip")
+            t0 = time.time()
+            urllib.request.urlretrieve(url, zp)
+            pre = f"golang.org/toolchain@v0.0.1-go{ver}.linux-amd64/"
+            with zipfile.ZipFile(zp) as z:
+                for m in z.infolist():
+                    if not m.filename.startswith(pre) or m.is_dir():
+                        continue
+                    out = os.path.join(tmp, "go", m.filename[len(pre):])
+                    os.makedirs(os.path.dirname(out), exist_ok=True)
+                    with z.open(m) as src, open(out, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if (m.external_attr >> 16) & 0o111:
+                        os.chmod(out, 0o755)
+            os.replace(os.path.join(tmp, "go"), dest)  # publish atomically: readers never see a half SDK
+            shutil.rmtree(tmp, ignore_errors=True)
+            _log("install_go", ver=ver, secs=round(time.time() - t0, 1))
+        cur = os.path.join(sdk, "current")
+        link_tmp = f"{cur}.{socket.gethostname()}.{os.getpid()}"
+        os.symlink("go" + ver, link_tmp)
+        os.replace(link_tmp, cur)
+    print(os.path.join(sdk, "current", "bin", "go"))
+    return 0
+
+
+def apt(pkgs: list[str]) -> int:
+    """Debian packages without root: resolve deps the image lacks, download, unpack into /agent/env/sys."""
+    base = os.path.join(ENV, "cache", "apt")
+    lists, cache = os.path.join(base, "lists"), os.path.join(base, "archives")
+    for d in (os.path.join(lists, "partial"), os.path.join(cache, "archives", "partial")):
+        os.makedirs(d, exist_ok=True)
+    o = ["-o", f"Dir::State::Lists={lists}", "-o", f"Dir::Cache={cache}", "-o", "Debug::NoLocking=1",
+         "-o", "APT::Sandbox::User=" + os.environ.get("USER", "agent"), "-o", "Dir::Etc::Parts=/nonexistent"]
+    t0 = time.time()
+    with Lease("sys"):
+        fresh = [n for n in os.listdir(lists) if n != "partial" and n != "lock"]
+        if not fresh or time.time() - os.stat(lists).st_mtime > 86400:
+            up = subprocess.run(["/usr/bin/apt-get", *o, "update", "-qq"], capture_output=True, text=True)
+            # The image's docker-clean hook tries to empty /var/cache/apt (read-only here): drop only that noise.
+            sys.stderr.write("".join(l + "\n" for l in up.stderr.splitlines() if not l.startswith("rm: cannot remove")))
+            if up.returncode != 0:
+                raise subprocess.CalledProcessError(up.returncode, "apt-get update")
+        sim = subprocess.run(["/usr/bin/apt-get", *o, "install", "-s", "-qq", *pkgs], capture_output=True, text=True, check=True)
+        need = [ln.split()[1] for ln in sim.stdout.splitlines() if ln.startswith("Inst ")]
+        wd = os.path.join(cache, f"dl-{socket.gethostname()}-{os.getpid()}")
+        os.makedirs(wd, exist_ok=True)
+        try:
+            if need:
+                subprocess.run(["/usr/bin/apt-get", *o, "download", "-qq", *need], cwd=wd, check=True)
+            root = os.path.join(ENV, "sys")
+            for deb in sorted(os.listdir(wd)):
+                subprocess.run(["dpkg-deb", "-x", os.path.join(wd, deb), root], check=True)
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        if need:
+            with open(os.path.join(ENV, "sys", ".installed"), "a") as f:
+                f.write("".join(n + "\n" for n in need))
+    _log("apt", pkgs=pkgs, installed=need, secs=round(time.time() - t0, 1))
+    print("installed:", " ".join(need) or "(nothing new: already in the image or the Agent env)")
+    return 0
+
+
+# ---- root installs ------------------------------------------------------------------------------
+
+def _proxy_post(path: str, body: dict, timeout: float = 1900) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+    base = _env_of("gateway_url").rstrip("/")
+    key = _env_of("run_key")
+    if not base or not key:
+        return 0, {"error": "no egress gateway in this sandbox"}
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with op.open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {"error": f"HTTP {e.code}"}
+    except OSError as e:
+        return 0, {"error": str(e)}
+
+
+def sys_install(pkgs: list[str]) -> int:
+    pkgs = [p for p in pkgs if p]
+    if not pkgs:
+        sys.stderr.write("usage: agent-env sys install <pkg>...\n")
+        return 2
+    if os.environ.get("AGENT_SYS_ROOT") != "1":
+        sys.stderr.write("[agent-env] root installs are off for this Agent; installing in user space instead "
+                         "(agent-env apt: no maintainer scripts, files under /agent/env/sys)\n")
+        return apt(pkgs)
+    sys.stderr.write(f"[agent-env] installing as root in this sandbox: {' '.join(pkgs)} (recorded for this Agent). "
+                     "Big packages on a cold mirror can take several minutes: give this command a timeout of 900 s. "
+                     "If your command times out the install keeps going; do not start it again, check with "
+                     "`agent-env sys list`.\n")
+    t0 = time.time()
+    st, res = _proxy_post("/sys/v1/install", {"pkgs": pkgs})
+    _log("sys_install", pkgs=pkgs, status=st, ok=res.get("ok"), installed=res.get("installed"), secs=round(time.time() - t0, 1))
+    for line in (res.get("stderr") or "").splitlines()[-15:]:
+        sys.stderr.write(line + "\n")
+    if st == 200 and res.get("ok"):
+        inst = res.get("installed") or {}
+        print("installed: " + ", ".join(f"{k} {v}" for k, v in inst.items()))
+        print("recorded in this Agent's package list; the Agent's next cards start from an image that already has them")
+        return 0
+    if st == 409 and res.get("busy"):
+        sys.stderr.write(f"[agent-env] not started: {res.get('error')}\n")
+        return 75  # EX_TEMPFAIL
+    sys.stderr.write(f"[agent-env] install failed ({st}): {res.get('error') or res.get('audit') or 'see above'}\n")
+    return 1
+
+
+def sys_list() -> int:
+    import urllib.request
+    base = _env_of("gateway_url").rstrip("/")
+    key = _env_of("run_key")
+    req = urllib.request.Request(base + "/sys/v1/list", headers={"Authorization": "Bearer " + key})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+        print(json.dumps(json.loads(r.read() or b"{}"), ensure_ascii=False, indent=1))
+    return 0
+
+
+APT_READONLY = {"show", "showsrc", "search", "policy", "list", "depends", "rdepends", "changelog", "download",
+                "source", "help", "-h", "--help", "-v", "--version", "moo", "check", "indextargets"}
+
+
+def wrap_apt(tool: str, args: list[str]) -> int:
+    """apt-get / apt / sudo shims: installs become `sys install`; read-only verbs run as the sandbox user."""
+    if tool == "sudo":
+        rest = [a for a in args if not a.startswith("-") or a in ("--",)]
+        rest = rest[1:] if rest[:1] == ["--"] else rest
+        while rest and "=" in rest[0] and not rest[0].startswith("/"):
+            rest = rest[1:]  # sudo VAR=value cmd
+        if rest and os.path.basename(rest[0]) in ("apt-get", "apt", "apt-cache"):
+            return wrap_apt(os.path.basename(rest[0]), rest[1:])
+        sys.stderr.write("[agent-env] there is no root shell in this sandbox. Root is only for Debian packages: "
+                         "`sudo apt-get install <pkg>` (or `agent-env sys install <pkg>`).\n")
+        return 1
+    words = [a for a in args if not a.startswith("-")]
+    verb = words[0] if words else ""
+    if verb in ("install", "reinstall"):
+        pkgs = [w for w in words[1:] if not w.endswith(".deb")]
+        return sys_install(pkgs)
+    if verb in ("update", "upgrade", "dist-upgrade", "full-upgrade", "autoremove", "clean", "autoclean"):
+        if verb == "update":
+            print("[agent-env] package lists are refreshed by the root installer; nothing to do")
+            return 0
+        sys.stderr.write(f"[agent-env] `{tool} {verb}` is not available; install named packages instead\n")
+        return 1
+    if verb in ("remove", "purge"):
+        sys.stderr.write("[agent-env] packages are not removed from a running card; ask the Agent's owner to drop the "
+                         "entry from its package list (the next image rebuild leaves it out)\n")
+        return 1
+    real = "/usr/bin/" + ("apt-cache" if tool == "apt-cache" else tool)
+    os.execv(real, [real] + args)
+
+
+# ---- JDK / Maven / Gradle into the Agent env ------------------------------------------------------
+# Temurin GA builds from the dependency cache (/github/ = GitHub release downloads only). sha256 = Adoptium API.
+JDKS = {
+    "8": ("adoptium/temurin8-binaries/releases/download/jdk8u514-b01/OpenJDK8U-jdk_x64_linux_hotspot_8u514b01.tar.gz",
+          "27eda854481d20806d918b30cdd417c6bed4fd15882e24f3595dc8ae7fb5d095", "8u514-b01"),
+    "17": ("adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+           "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4", "17.0.21.1+2"),
+    "21": ("adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+           "bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e", "21.0.13.1+2"),
+}
+MAVENS = {
+    "3.9.9": ("maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.tar.gz", "sha512",
+              "a555254d6b53d267965a3404ecb14e53c3827c09c3b94b5678835887ab404556bfaf78dcfe03ba76fa2508649dca8531c74bca4d5846513522404d48e8c4ac8b"),
+    "3.6.3": ("maven2/org/apache/maven/apache-maven/3.6.3/apache-maven-3.6.3-bin.tar.gz", "sha512",
+              "c35a1803a6e70a126e80b2b3ae33eed961f83ed74d18fcd16909b2d44d7dada3203f1ffe726c17ef8dcca2dcaa9fca676987befeadc9b9f759967a8cb77181c0"),
+}
+GRADLES = {
+    "8.14.3": ("github/gradle/gradle-distributions/releases/download/v8.14.3/gradle-8.14.3-bin.zip", "sha256",
+               "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531"),
+}
+MAVEN_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
+<!-- agent-env: everything through the dependency cache (read-only maven2 proxy). The local
+     repository is per card (MAVEN_OPTS -Dmaven.repo.local=/agent/m2-card); /agent/env/m2 is this Agent's read-only
+     shared tail (Maven >= 3.9: maven.repo.local.tail), merged by the scheduler after each card. -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <mirror><id>sandbox-cache</id><mirrorOf>*</mirrorOf><name>maven2 dependency cache</name><url>%s/maven2/</url></mirror>
+  </mirrors>
+</settings>
+""" % PKG_CACHE
+
+
+def _download(url: str, dest: str, algo: str, digest: str) -> None:
+    import hashlib
+    import urllib.request
+    h = hashlib.new(algo)
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with op.open(url, timeout=600) as r, open(dest, "wb") as f:
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+            f.write(b)
+    if h.hexdigest() != digest:
+        raise RuntimeError(f"{algo} mismatch for {url}")
+
+
+def _install_archive(kind: str, ver: str, url: str, algo: str, digest: str) -> str:
+    """Download + verify + unpack into <ENV>/<kind>/<ver>, published atomically under the <kind> lease."""
+    root = os.path.join(ENV, kind)
+    dest = os.path.join(root, ver)
+    os.makedirs(root, exist_ok=True)
+    with Lease(kind):
+        if os.path.isdir(dest):
+            return dest
+        tmp = os.path.join(root, f".tmp-{socket.gethostname()}-{os.getpid()}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        t0 = time.time()
+        arc = os.path.join(tmp, "a")
+        sys.stderr.write(f"[agent-env] downloading {kind} {ver} from the dependency cache\n")
+        _download(url, arc, algo, digest)
+        out = os.path.join(tmp, "x")
+        if url.endswith(".zip"):
+            with zipfile.ZipFile(arc) as z:
+                for m in z.infolist():
+                    p = os.path.normpath(os.path.join(out, m.filename))
+                    if not p.startswith(out + os.sep):
+                        continue
+                    if m.is_dir():
+                        os.makedirs(p, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    with z.open(m) as src, open(p, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if (m.external_attr >> 16) & 0o111:
+                        os.chmod(p, 0o755)
+        else:
+            # Debian 12's python3 (3.11.2) has no extractall(filter=): use tar, never as root, no owners/devices kept
+            os.makedirs(out)
+            subprocess.run(["tar", "-xzf", arc, "-C", out, "--no-same-owner"], check=True)
+        tops = os.listdir(out)
+        src = os.path.join(out, tops[0]) if len(tops) == 1 else out
+        os.replace(src, dest)
+        shutil.rmtree(tmp, ignore_errors=True)
+        _log("install_" + kind, ver=ver, secs=round(time.time() - t0, 1))
+    return dest
+
+
+def _set_current(kind: str, ver: str) -> None:
+    root = os.path.join(ENV, kind)
+    cur = os.path.join(root, "current")
+    tmp = f"{cur}.{socket.gethostname()}.{os.getpid()}"
+    os.symlink(ver, tmp)
+    os.replace(tmp, cur)
+
+
+def _write_toolchains() -> None:
+    """~/.m2-independent toolchains.xml listing every installed JDK (maven-toolchains-plugin picks by version)."""
+    root = os.path.join(ENV, "jdk")
+    items = []
+    for v in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        if v in JDKS and os.path.isdir(os.path.join(root, v)):
+            ver = "1.8" if v == "8" else v
+            items.append(f"  <toolchain><type>jdk</type><provides><version>{ver}</version><vendor>temurin</vendor>"
+                         f"</provides><configuration><jdkHome>{ENV}/jdk/{v}</jdkHome></configuration></toolchain>")
+    body = '<?xml version="1.0" encoding="UTF-8"?>\n<toolchains>\n' + "\n".join(items) + "\n</toolchains>\n"
+    mroot = os.path.join(ENV, "maven")
+    # global toolchains of every installed Maven (${maven.home}/conf/toolchains.xml): HOME is new on every card
+    for v in os.listdir(mroot) if os.path.isdir(mroot) else []:
+        conf = os.path.join(mroot, v, "conf")
+        if v in MAVENS and os.path.isdir(conf) and not os.path.islink(conf):
+            with open(os.path.join(conf, "toolchains.xml.tmp"), "w") as f:
+                f.write(body)
+            os.replace(os.path.join(conf, "toolchains.xml.tmp"), os.path.join(conf, "toolchains.xml"))
+
+
+def cmd_jdk(args: list[str]) -> int:
+    ver = (args[0] if args else "17").removeprefix("1.")
+    if ver not in JDKS:
+        sys.stderr.write(f"usage: agent-env jdk <{'|'.join(JDKS)}> [--default]\n")
+        return 2
+    path, sha, full = JDKS[ver]
+    dest = _install_archive("jdk", ver, f"{PKG_CACHE}/github/{path}", "sha256", sha)
+    if "--default" in args or not os.path.exists(os.path.join(ENV, "jdk", "current")):
+        _set_current("jdk", ver)
+    _write_toolchains()
+    cur = os.path.realpath(os.path.join(ENV, "jdk", "current"))
+    print(f"JDK {full} at {dest}" + (" (default: JAVA_HOME=/agent/env/jdk/current)" if cur == os.path.realpath(dest) else
+                                     f"\nthis shell only: eval \"$(agent-env use jdk {ver})\""))
+    return 0
+
+
+def cmd_maven(args: list[str]) -> int:
+    ver = args[0] if args and not args[0].startswith("-") else "3.9.9"
+    if ver not in MAVENS:
+        sys.stderr.write(f"usage: agent-env maven [{'|'.join(MAVENS)}]\n")
+        return 2
+    path, algo, dig = MAVENS[ver]
+    dest = _install_archive("maven", ver, f"{PKG_CACHE}/{path}", algo, dig)
+    conf = os.path.join(dest, "conf", "settings.xml")
+    with open(conf + ".tmp", "w") as f:
+        f.write(MAVEN_SETTINGS)
+    os.replace(conf + ".tmp", conf)
+    if "--default" in args or not os.path.exists(os.path.join(ENV, "maven", "current")):
+        _set_current("maven", ver)
+    _write_toolchains()
+    print(f"Maven {ver} at {dest} (settings: maven2 dependency cache)")
+    if not os.path.exists(os.path.join(ENV, "jdk", "current")):
+        print("no JDK yet: agent-env jdk 17")
+    return 0
+
+
+def cmd_gradle(args: list[str]) -> int:
+    ver = args[0] if args and not args[0].startswith("-") else "8.14.3"
+    if ver not in GRADLES:
+        sys.stderr.write(f"usage: agent-env gradle [{'|'.join(GRADLES)}]\n")
+        return 2
+    path, algo, dig = GRADLES[ver]
+    dest = _install_archive("gradle", ver, f"{PKG_CACHE}/{path}", algo, dig)
+    if "--default" in args or not os.path.exists(os.path.join(ENV, "gradle", "current")):
+        _set_current("gradle", ver)
+    print(f"Gradle {ver} at {dest} (repositories and toolchains come from the card's GRADLE_USER_HOME)")
+    return 0
+
+
+def cmd_use(args: list[str]) -> int:
+    if len(args) == 2 and args[0] == "jdk" and os.path.isdir(os.path.join(ENV, "jdk", args[1].removeprefix("1."))):
+        h = os.path.join(ENV, "jdk", args[1].removeprefix("1."))
+        print(f'export JAVA_HOME="{h}"; export PATH="{h}/bin:$PATH"')
+        return 0
+    sys.stderr.write("usage: eval \"$(agent-env use jdk <installed version>)\"\n")
+    return 2
+
+
+def info() -> int:
+    out = {"env": ENV, "writable": env_writable(), "readonly_reason": "", "locks": {}}
+    ro = os.path.join(ENV, ".readonly")
+    if os.path.exists(ro):
+        out["readonly_reason"] = open(ro).read().strip()
+    if os.path.isdir(LOCKS):
+        for n in os.listdir(LOCKS):
+            p = os.path.join(LOCKS, n)
+            try:
+                out["locks"][n] = {"age_s": round(time.time() - os.stat(p).st_mtime, 1), **json.load(open(p))}
+            except (OSError, ValueError):
+                pass
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+REPO_USER_PATHS = {"settings.xml": ".m2/settings.xml", "npmrc": ".npmrc"}
+
+
+def install_repo_config(src_dir: str, home: str) -> list[str]:
+    """Copy the platform's registry client files into the user's config paths, never over an existing one (same rule
+    as sandbox_platform/repo_proxy.install_user_config; this tool runs inside the sandbox without that package)."""
+    done = []
+    for fn, rel in REPO_USER_PATHS.items():
+        src, dst = os.path.join(src_dir, fn), os.path.join(home, rel)
+        if os.path.isfile(src) and not os.path.lexists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+            done.append(rel)
+    return done
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    c = argv[0]
+    try:
+        if c == "wrap" and "--" in argv:
+            return cmd_wrap(argv[1], argv[argv.index("--") + 1:])
+        if c == "lock" and "--" in argv:
+            return run_locked(argv[1], argv[argv.index("--") + 1:])
+        if c == "install-go":
+            return install_go(argv[1] if len(argv) > 1 else GO_DEFAULT)
+        if c == "apt":
+            return apt(argv[1:])
+        if c == "info":
+            return info()
+        if c == "wrap-apt" and "--" in argv:
+            return wrap_apt(argv[1], argv[argv.index("--") + 1:])
+        if c == "sys" and len(argv) > 1 and argv[1] == "install":
+            return sys_install(argv[2:])
+        if c == "sys" and len(argv) > 1 and argv[1] == "list":
+            return sys_list()
+        if c == "jdk":
+            return cmd_jdk(argv[1:])
+        if c == "maven":
+            return cmd_maven(argv[1:])
+        if c == "gradle":
+            return cmd_gradle(argv[1:])
+        if c == "use":
+            return cmd_use(argv[1:])
+        if c == "repo-config":
+            # works without an Agent env too (the files come from the platform, not from /agent/env)
+            src = os.environ.get("SANDBOX_REPO_DIR", "")
+            if src and os.path.isdir(src):
+                done = install_repo_config(src, os.path.expanduser("~"))
+                if done:
+                    _log("repo_config", files=done)
+            return 0
+        if c == "ensure-venv":
+            # sandbox start (the caller's entry script): make `python3 -m pip` and `pip` work from the first command, not
+            # only after the agent happens to call the pip shim.
+            if env_writable():
+                ensure_venv()
+            return 0
+    except TimeoutError as exc:
+        sys.stderr.write(f"[agent-env] {exc}\n")
+        return 75
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

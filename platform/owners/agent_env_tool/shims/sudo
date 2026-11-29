@@ -1,0 +1,3 @@
+#!/bin/sh
+# there is no root shell in the sandbox; `sudo apt-get install x` is routed to agent-env sys install.
+exec /usr/bin/python3 /opt/agent-env/bin/agent-env wrap-apt sudo -- "$@"

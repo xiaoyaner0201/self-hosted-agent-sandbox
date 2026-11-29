@@ -1,5 +1,20 @@
 # Changelog
 
+## platform 0.1.0 — sandbox platform services (new package, own version)
+
+`platform/` joins the repository: the host-side services and in-sandbox tools a self-hosted fleet of agent
+sandboxes needs around the SDK, for any caller (agent run, CI job, Temporal activity). Egress gateway core (run
+keys, credential stripping, audit, Git boundary, public MCP, read-only private registries, pacing), admission client,
+holder lease, host root helper, owner data helper, and per-owner persistence (environment volume, system packages and
+per-owner images, restic cold store, a generic per-owner git store whose layout the caller defines, operator reset
+CLI). Deployment values come from `SANDBOX_*` / `SYS_*` / `OWNER_*`; see `platform/README.md`.
+
+- Imported as one commit from the private repository where these modules grew (no history).
+- `tools/pack.py` builds `shas-sdk-<version>.tar.gz` and `shas-platform-<version>.tar.gz` from one commit,
+  byte-identical on a rebuild, for consumers that pin by sha256.
+- Offline gates: `platform/tests/test_gateway.py`, `test_owner_git.py`, `test_layering.py` (no caller-specific
+  names in code, no private addresses or personal domains anywhere in `platform/`), `tools/test_pack.py`.
+
 ## 0.5.0rc4 — prerelease (home use; not published)
 
 Additive; existing Pod JSON (and the golden samples) render unchanged.

@@ -1,0 +1,7 @@
+#!/bin/sh
+# dpkg wrapper: in a capability-less root (CapEff 0, the in-card root of agent-sys-apply), chown of
+# package files returns EPERM; preload the shim that reports success instead. Normal root (image rebuilds) is untouched.
+if grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status; then
+  export LD_PRELOAD=/usr/local/lib/agent-eperm-ok.so
+fi
+exec /usr/bin/dpkg --force-unsafe-io "$@"
