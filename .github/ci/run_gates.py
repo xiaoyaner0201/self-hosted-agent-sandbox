@@ -27,6 +27,11 @@ GATES = [
     ("ported/test_pullback_ctime", ["tests/ported/test_pullback_ctime.py"], True),
     ("ported/test_pullback_bounded", ["tests/ported/test_pullback_bounded.py"], True),
     ("ported/test_exec_code_sandbox", ["tests/ported/test_exec_code_sandbox.py"], True),
+    # platform/ (sandbox platform services, separate package and version): its own offline gates
+    ("platform/test_layering", ["platform/tests/test_layering.py"], False),
+    ("platform/test_gateway", ["platform/tests/test_gateway.py"], False),
+    ("platform/test_owner_git", ["platform/tests/test_owner_git.py"], False),
+    ("platform/test_pack", ["tools/test_pack.py"], False),
 ]
 
 
