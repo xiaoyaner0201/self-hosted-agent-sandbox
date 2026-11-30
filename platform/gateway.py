@@ -95,6 +95,69 @@ def search_reason(body: object, models: list[str]) -> str | None:
     return None
 
 
+class UpstreamPool:
+    """Idle keep-alive connections to upstreams, per (scheme, host, port).
+
+    Opening a TLS connection to a distant upstream costs one TCP and one TLS round trip on every request when each
+    request gets a fresh connection; a client that sends a handful of short requests in a row (an MCP handshake:
+    initialize, notifications/initialized, tools/list) pays it each time. A connection goes back to the pool only when
+    its response was read to the end and the upstream did not ask to close it; idle connections older than
+    ``idle_s`` (kept below common server keep-alive timeouts) are dropped instead of reused."""
+
+    def __init__(self, max_idle: int = 8, idle_s: float = 20.0, clock=time.monotonic):
+        self.max_idle, self.idle_s, self.clock = max_idle, idle_s, clock
+        self.idle: dict[tuple, list] = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def key(up) -> tuple:
+        return (up.scheme, up.hostname, up.port)
+
+    def get(self, up, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        """(connection, reused)."""
+        k = self.key(up)
+        now = self.clock()
+        stale = []
+        conn = None
+        with self.lock:
+            lst = self.idle.get(k, [])
+            while lst:
+                c, at = lst.pop()
+                if now - at < self.idle_s:
+                    conn = c
+                    break
+                stale.append(c)
+        for c in stale:
+            c.close()
+        if conn is not None:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            return conn, True
+        return self.fresh(up, timeout), False
+
+    @staticmethod
+    def fresh(up, timeout: float) -> http.client.HTTPConnection:
+        cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
+        return cls(up.hostname, up.port, timeout=timeout)
+
+    def put(self, up, conn: http.client.HTTPConnection) -> None:
+        k = self.key(up)
+        with self.lock:
+            lst = self.idle.setdefault(k, [])
+            if len(lst) < self.max_idle:
+                lst.append((conn, self.clock()))
+                return
+        conn.close()
+
+    def close(self) -> None:
+        with self.lock:
+            conns = [c for lst in self.idle.values() for c, _ in lst]
+            self.idle.clear()
+        for c in conns:
+            c.close()
+
+
 class Pacer:
     """Gateway-wide pacing of chosen routes: at most ``rpm`` requests may start in any rolling 60 s.
     A request over budget waits for the oldest start to age out instead of being refused, so a burst from several runs
@@ -155,6 +218,7 @@ class Gateway:
         self.runs: dict[str, dict] = {}
         self.lock = threading.Lock()
         self.public_mcp = public_mcp.load_upstreams()
+        self.pmcp_pool = UpstreamPool()
         self.repos = repo_proxy.load_upstreams()
         self._http: socketserver.ThreadingTCPServer | None = None
         self._admin: socketserver.UnixStreamServer | None = None
@@ -692,15 +756,25 @@ class Gateway:
                 up = urllib.parse.urlsplit(cfg["url"])
                 hdr = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "cookie"}
                 hdr["Host"] = up.netloc
-                conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
-                conn = conn_cls(up.hostname, up.port, timeout=300)
-                status, bytes_out = 502, 0
+                conn, reused = gw.pmcp_pool.get(up, timeout=300)
+                status, bytes_out, pooled, retried = 502, 0, False, False
                 try:
                     target = public_mcp.target_path(up.path, tail)
                     if body is not None:
                         hdr["Content-Length"] = str(len(body))
-                    conn.request(self.command, target, body=body, headers=hdr)
-                    resp = conn.getresponse()
+                    try:
+                        conn.request(self.command, target, body=body, headers=hdr)
+                        resp = conn.getresponse()
+                    except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                        # An idle pooled connection the upstream already closed fails before any response: the
+                        # request never reached the server, so it is sent once more on a fresh connection.
+                        if not reused:
+                            raise
+                        conn.close()
+                        conn = gw.pmcp_pool.fresh(up, timeout=300)
+                        retried = True
+                        conn.request(self.command, target, body=body, headers=hdr)
+                        resp = conn.getresponse()
                     status = resp.status
                     self._resp_started = True
                     self.send_response(resp.status)
@@ -716,6 +790,13 @@ class Gateway:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                         self.wfile.flush()
                         bytes_out += len(chunk)
+                    # Reused only when the response was read to its end (some Python versions mark it finished
+                    # only on a read() that sees the end) and the upstream did not ask to close.
+                    resp.read()
+                    if resp.isclosed() and not resp.will_close:
+                        # back in the pool before the client sees the end, so its next request can take it
+                        gw.pmcp_pool.put(up, conn)
+                        pooled = True
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
                 except Exception as exc:
@@ -726,12 +807,13 @@ class Gateway:
                         except Exception:
                             pass
                 finally:
-                    conn.close()
+                    if not pooled:
+                        conn.close()
                     a = gw.audit_fields(run)
                     emit(ev="proxy_req", m=self.command, kind="pmcp", mcp=name, rpc=methods, tool=tools,
                          agent=a.get("agent", ""), provider=run.get("provider", gw.default_provider), card=a.get("card", ""),
                          task=a.get("task", ""), up=up.netloc, status=status, ms=int((time.monotonic() - t0) * 1000),
-                         bytes_in=self._bytes_in, bytes_out=bytes_out)
+                         bytes_in=self._bytes_in, bytes_out=bytes_out, reused=reused and not retried)
 
             def repo(self, run: dict, rest: str, t0: float):
                 """/repo/<name>/<path> -> the configured private registry, read-only, with the gateway's own account. Writes are refused before anything reaches the registry."""
@@ -861,6 +943,7 @@ class Gateway:
         return self._http.server_address
 
     def stop(self) -> None:
+        self.pmcp_pool.close()
         if self._http:
             self._http.shutdown()
             self._http.server_close()
