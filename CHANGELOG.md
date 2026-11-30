@@ -1,5 +1,15 @@
 # Changelog
 
+## platform 0.1.1 — public MCP: keep-alive upstream connections
+
+- `/pmcp/` reuses idle keep-alive connections to the upstream (`UpstreamPool`, per scheme/host/port, at most 8 idle
+  per upstream, dropped after 20 s idle). Before, every request opened a new TCP + TLS connection; an MCP client's
+  startup (initialize, notifications/initialized, GET, tools/list) paid four handshakes to a distant upstream in a
+  row. Measured from a home gateway to a public documentation MCP: startup p50 3.7 s → 1.9–2.3 s.
+- A connection is pooled only after its response was read to the end and the upstream did not ask to close it. A
+  pooled connection the upstream already dropped is retried once on a fresh connection (the request never reached the
+  upstream). `proxy_req` for `/pmcp/` gains `reused`.
+
 ## platform 0.1.0 — sandbox platform services (new package, own version)
 
 `platform/` joins the repository: the host-side services and in-sandbox tools a self-hosted fleet of agent

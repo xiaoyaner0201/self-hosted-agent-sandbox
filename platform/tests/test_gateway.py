@@ -9,7 +9,9 @@ platform/gateway.py. Checked against a fake upstream:
   * keep-alive: a refused request with a body leaves the connection usable for the next request;
   * large bodies stream through as chunked (memory stays flat), small ones keep Content-Length;
   * the Git boundary (git_policy) refuses a push to main before anything reaches the forge;
-  * admission.admit_wait passes ns= to the service and fails open when it is unreachable.
+  * admission.admit_wait passes ns= to the service and fails open when it is unreachable;
+  * public MCP (/pmcp/): consecutive requests reuse one keep-alive upstream connection; a response that closes the
+    connection is not pooled; an idle pooled connection the upstream dropped is retried once on a fresh connection.
 """
 from __future__ import annotations
 
@@ -240,6 +242,114 @@ class Admission(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SANDBOX_ADMIT_FAILOPEN_S": "999"}):
             with self.assertRaises(Mine):
                 hook(None)
+
+
+
+class _McpUp(http.server.BaseHTTPRequestHandler):
+    """Fake public MCP upstream: counts TCP connections; ``close_after`` answers with Connection: close."""
+    protocol_version = "HTTP/1.1"
+    conns: set = set()
+    close_after = False
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        _McpUp.conns.add(self.client_address)
+        out = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        if _McpUp.close_after:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        self.wfile.write(out)
+
+
+class McpGateway(JobGateway):
+    def dispatch(self, h, run, raw_path, t0):
+        raw_path = h._path_without_key()
+        kind, _, tail = raw_path.lstrip("/").partition("/")
+        if kind == "pmcp":
+            return h.public_mcp(run, "/" + tail, t0)
+        return h._deny(404, "unknown_route")
+
+
+class PublicMcpKeepAlive(unittest.TestCase):
+    def setUp(self):
+        _McpUp.conns = set()
+        _McpUp.close_after = False
+        self.up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpUp)
+        threading.Thread(target=self.up.serve_forever, daemon=True).start()
+        self.td = tempfile.TemporaryDirectory()
+        env = json.dumps({"docs": {"url": f"http://127.0.0.1:{self.up.server_address[1]}/mcp"}})
+        with mock.patch.dict(os.environ, {"PUBLIC_MCP_UPSTREAMS": env}):
+            self.gw = McpGateway({}, listen_addr=("127.0.0.1", 0), admin_sock=os.path.join(self.td.name, "a.sock"))
+        self.port = self.gw.start()[1]
+        # audit lines are emitted from the gateway's request threads: capture them at the source
+        self.events = []
+        patcher = mock.patch.object(gateway, "emit", lambda **kw: self.events.append(kw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.rk = "rk_" + os.urandom(12).hex()
+        with contextlib.redirect_stdout(io.StringIO()):
+            gateway.admin_cmd(self.gw.admin_sock, f"REGISTER {self.rk} job_ci_build_1")
+        self.gw.runs[self.rk]["pmcp"] = ["docs"]
+
+    def tearDown(self):
+        self.gw.stop()
+        self.up.shutdown()
+        self.up.server_close()
+        self.td.cleanup()
+
+    def call(self, n=1):
+        sts = []
+        for _ in range(n):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            c.request("POST", "/pmcp/docs", body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                      headers={"Authorization": f"Bearer {self.rk}", "Content-Type": "application/json"})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            sts.append(r.status)
+        return sts
+
+    def audit(self, n):
+        # the audit line is written in the gateway's finally block, after the client already has the response
+        deadline = time.monotonic() + 5
+        while True:
+            got = [e for e in list(self.events) if e.get("kind") == "pmcp"]
+            if len(got) >= n or time.monotonic() > deadline:
+                return got
+            time.sleep(0.01)
+
+    def test_consecutive_requests_share_one_upstream_connection(self):
+        self.assertEqual(self.call(4), [200] * 4)
+        self.assertEqual(len(_McpUp.conns), 1, "four requests, one upstream TCP connection")
+        self.assertEqual([a["reused"] for a in self.audit(4)], [False, True, True, True])
+
+    def test_connection_close_is_not_pooled(self):
+        _McpUp.close_after = True
+        self.assertEqual(self.call(3), [200] * 3)
+        self.assertEqual(len(_McpUp.conns), 3)
+        self.assertEqual([a["reused"] for a in self.audit(3)], [False, False, False])
+
+    def test_stale_pooled_connection_is_retried_fresh(self):
+        self.assertEqual(self.call(1), [200])
+        # the upstream drops the idle connection (server keep-alive timeout): close the pooled socket's peer side
+        with self.gw.pmcp_pool.lock:
+            (conn, _), = [x for lst in self.gw.pmcp_pool.idle.values() for x in lst]
+        conn.sock.shutdown(2)
+        self.assertEqual(self.call(1), [200], "the request is sent again on a new connection, not answered 502")
+        self.assertEqual(len(_McpUp.conns), 2)
+        self.assertEqual(self.audit(2)[-1]["reused"], False)
+
+    def test_idle_connections_expire(self):
+        self.gw.pmcp_pool.idle_s = 0.0
+        self.assertEqual(self.call(2), [200, 200])
+        self.assertEqual(len(_McpUp.conns), 2, "an idle connection older than idle_s is not reused")
 
 
 if __name__ == "__main__":
