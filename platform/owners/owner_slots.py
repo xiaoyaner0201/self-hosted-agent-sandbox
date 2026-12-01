@@ -54,6 +54,13 @@ class Slot:
         finally:
             os.close(fd)
 
+    def close_inherited(self) -> None:
+        """In a forked child: drop this process's copy of the descriptor WITHOUT unlocking (flock belongs to the open
+        file, shared with the parent; LOCK_UN here would free the parent's slot). The slot stays with the parent."""
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
     def __enter__(self):
         return self
 
