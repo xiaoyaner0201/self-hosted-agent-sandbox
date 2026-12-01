@@ -116,6 +116,42 @@ class Lock(Base):
         owner_git.excl_lock(self.repo, "next", wait=5, stale=0.5)()
 
 
+class Prepare(unittest.TestCase):
+    """Several first runs of one owner start together: none may lose a ``git init`` / first-commit race."""
+
+    def _race(self, fn, n=8):
+        import multiprocessing as mp
+        ctx = mp.get_context("fork")
+        repo = pathlib.Path(tempfile.mkdtemp()) / "owners" / "job" / "nightly" / NOTES.name
+        barrier, q = ctx.Barrier(n), ctx.Queue()
+
+        def work():
+            barrier.wait()
+            try:
+                fn(repo)
+                q.put("ok")
+            except Exception as exc:  # noqa: BLE001
+                q.put(repr(exc)[:200])
+        ps = [ctx.Process(target=work) for _ in range(n)]
+        for p in ps:
+            p.start()
+        for p in ps:
+            p.join(60)
+        return repo, [q.get(timeout=5) for _ in ps]
+
+    def test_concurrent_prepare(self):
+        for _ in range(5):
+            repo, res = self._race(lambda r: owner_git.prepare(r, "nightly", NOTES))
+            self.assertEqual(res, ["ok"] * len(res), res)
+            self.assertEqual(git(repo, "rev-list", "--count", "HEAD"), "1")
+
+    def test_ensure_repo_locked(self):
+        repo, res = self._race(lambda r: owner_git.ensure_repo_locked(r, "nightly", NOTES))
+        self.assertEqual(res, ["ok"] * len(res), res)
+        self.assertEqual(git(repo, "log", "-1", "--format=%ae"), "nightly@example.invalid")
+        self.assertEqual(owner_git.ensure_repo_locked(repo, "nightly", NOTES), git(repo, "rev-parse", "HEAD"))
+
+
 class Registry(unittest.TestCase):
     def test_layouts_from_json(self):
         reg = {"notes": NOTES.to_dict(), "_aliases": {"note-freeze": ["store-freeze", "--store", "notes"]}}

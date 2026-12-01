@@ -1,5 +1,16 @@
 # Changelog
 
+## platform 0.2.0 — per-owner concurrency slots; git store preparation under the owner lock
+
+- New `owners/owner_slots.py`: at most N runs of one owner hold a sandbox at the same time. A run takes a slot before
+  it creates its sandbox and waits (it is not failed) while all N are taken; `SlotTimeout` after the caller's timeout.
+  Slots are flock()ed files `<owner dir>/slots/slot-<i>.lock`: no service, freed by the kernel when the holder dies,
+  never follow a symlink. `limit_for(id, spec)` reads an int or `{"<id>": n, "*": n}`; 0 = no limit.
+- `owner_git.prepare` now holds the per-owner flock for the whole preparation. Before, two first runs of one owner
+  started together both saw no `.git` and raced `git init` / the first commit; the loser exited 128 (8 parallel
+  prepares on a fresh owner: 70 of 80 failed before, 0 after). New `ensure_repo_locked` for an operator that creates
+  an owner's store before its first run.
+
 ## platform 0.1.1 — public MCP: keep-alive upstream connections
 
 - `/pmcp/` reuses idle keep-alive connections to the upstream (`UpstreamPool`, per scheme/host/port, at most 8 idle

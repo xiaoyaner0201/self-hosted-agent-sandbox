@@ -220,6 +220,11 @@ def _lock(repo: pathlib.Path, owner_id: str):
     return lf
 
 
+def _unlock(lf) -> None:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    lf.close()
+
+
 def validate_unit_dir(layout: Layout, entry: pathlib.Path) -> str | None:
     name = entry.name
     if not unit_name_ok(layout, name):
@@ -270,16 +275,34 @@ def _git(repo: pathlib.Path, *args: str, check: bool = True, extra: dict | None 
 
 def prepare(repo: pathlib.Path, owner_id: str, layout: Layout) -> str:
     """Make the repo usable as a live work tree: repo exists, .locks excluded, work tree owned by the sandbox uid
-    (the .git directory stays root-owned and is mounted read-only). Returns HEAD."""
-    ensure_repo(repo, owner_id, layout)
-    excl = repo / ".git" / "info" / "exclude"
-    cur = excl.read_text() if excl.exists() else ""
-    add = [e for e in EXCLUDE if e not in cur.split()]
-    if add:
-        excl.write_text(cur + ("" if cur.endswith("\n") or not cur else "\n") + "\n".join(add) + "\n")
-    _safe_locks_dir(repo)
-    chown_worktree(repo)
-    return head(repo)
+    (the .git directory stays root-owned and is mounted read-only). Returns HEAD.
+
+    Several runs of one owner start at once: the whole preparation holds the per-owner flock, otherwise two first
+    runs both see no .git and race ``git init`` / the first commit (exit 128 on the loser)."""
+    lf = _lock(repo, owner_id)
+    try:
+        ensure_repo(repo, owner_id, layout)
+        excl = repo / ".git" / "info" / "exclude"
+        cur = excl.read_text() if excl.exists() else ""
+        add = [e for e in EXCLUDE if e not in cur.split()]
+        if add:
+            excl.write_text(cur + ("" if cur.endswith("\n") or not cur else "\n") + "\n".join(add) + "\n")
+        _safe_locks_dir(repo)
+        chown_worktree(repo)
+        return head(repo)
+    finally:
+        _unlock(lf)
+
+
+def ensure_repo_locked(repo: pathlib.Path, owner_id: str, layout: Layout) -> str:
+    """ensure_repo under the per-owner flock (an operator pre-creating an owner's store before its first run).
+    Returns HEAD."""
+    lf = _lock(repo, owner_id)
+    try:
+        ensure_repo(repo, owner_id, layout)
+        return head(repo)
+    finally:
+        _unlock(lf)
 
 
 def chown_worktree(repo: pathlib.Path) -> None:
