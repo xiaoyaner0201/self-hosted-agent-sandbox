@@ -97,6 +97,18 @@ class Slots(unittest.TestCase):
             peak = max(peak, cur)
         self.assertEqual(peak, 2, evs)
 
+    def test_forked_child_closes_without_freeing_parent_slot(self):
+        s = owner_slots.acquire(self.a, 1, timeout=1)
+        pid = os.fork()
+        if pid == 0:
+            s.close_inherited()
+            os._exit(0)
+        os.waitpid(pid, 0)
+        with self.assertRaises(owner_slots.SlotTimeout):
+            owner_slots.acquire(self.a, 1, timeout=0.3, poll=0.05)
+        s.release()
+        owner_slots.acquire(self.a, 1, timeout=1).release()
+
     def test_no_limit_and_spec(self):
         self.assertFalse(owner_slots.acquire(self.a, 0, timeout=0).held)
         self.assertEqual(owner_slots.limit_for("dev-a", "2"), 2)
