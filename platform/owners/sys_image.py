@@ -447,7 +447,8 @@ def merge_gradle(card_mod: pathlib.Path, tail_mod: pathlib.Path) -> dict:
                 out["bytes"] += dst.stat().st_size
 
     def size(d: pathlib.Path) -> int:
-        return sum(os.path.getsize(os.path.join(r, f)) for r, _d, fs in os.walk(d) for f in fs) if d.is_dir() else 0
+        return sum(os.lstat(os.path.join(r, f)).st_size for r, _d, fs in os.walk(d) for f in fs) \
+            if d.is_dir() and not d.is_symlink() else 0
 
     for meta in sorted(card_mod.glob("metadata-*")):
         if not meta.is_dir() or meta.is_symlink():
@@ -457,7 +458,9 @@ def merge_gradle(card_mod: pathlib.Path, tail_mod: pathlib.Path) -> dict:
             continue
         tmp = tail_mod / f".{meta.name}.new-{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(meta, tmp, symlinks=False, ignore=shutil.ignore_patterns("*.lock", "gc.properties"))
+        skip = shutil.ignore_patterns("*.lock", "gc.properties")
+        # symlinks=True + leave links out: a link the card planted is never followed (copied as its target's content)
+        shutil.copytree(meta, tmp, symlinks=True, ignore=lambda d, n: set(skip(d, n)) | _no_links(d, n))
         old = tail_mod / f".{meta.name}.old-{os.getpid()}"
         if dst.exists():
             os.replace(dst, old)
@@ -468,15 +471,39 @@ def merge_gradle(card_mod: pathlib.Path, tail_mod: pathlib.Path) -> dict:
     return out
 
 
+def _linked(path: pathlib.Path, base: pathlib.Path) -> bool:
+    """True when ``base`` or any component of ``path`` below it is a symlink (or ``path`` is not below ``base``)."""
+    try:
+        rel = path.relative_to(base)
+    except ValueError:
+        return True
+    cur = base
+    for part in (None, *rel.parts):
+        cur = cur if part is None else cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _no_links(src: str, names: list[str]) -> set[str]:
+    """copytree ignore callable: leave out every symlink (they are never copied, as links or as their targets)."""
+    return {n for n in names if os.path.islink(os.path.join(src, n))}
+
+
 def merge_m2(agent_root: pathlib.Path, card_m2: pathlib.Path, card_gradle: pathlib.Path | None = None) -> dict:
     """Serialised per Agent (same lock file family as the image rebuild, separate lock)."""
     fd = os.open(_state(agent_root) / "m2-merge.lock", os.O_CREAT | os.O_RDWR, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         t0 = time.time()
-        out = {"maven": merge_tree(card_m2, agent_root / "m2-tail")}
+        # the card cache is sandbox-writable: any of these components may have been replaced by a link (to another
+        # owner's files on this host); a linked component is never walked or copied from
+        out = {"maven": merge_tree(card_m2, agent_root / "m2-tail") if not _linked(card_m2, card_m2.parent)
+               else {"added": 0, "existed": 0, "skipped": 0, "bytes": 0, "reason": "linked_card_cache"}}
         if card_gradle is not None:
-            out["gradle"] = merge_gradle(card_gradle / "caches" / "modules-2", agent_root / "gradle-tail" / "modules-2")
+            mod = card_gradle / "caches" / "modules-2"
+            out["gradle"] = merge_gradle(mod, agent_root / "gradle-tail" / "modules-2") \
+                if not _linked(mod, card_gradle.parent) else {"card_files": 0, "added": 0, "reason": "linked_card_cache"}
         out["secs"] = round(time.time() - t0, 2)
         return out
     finally:

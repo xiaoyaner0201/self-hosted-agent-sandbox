@@ -1,5 +1,27 @@
 # Changelog
 
+## platform 0.2.1 — host-side walkers never follow a sandbox-planted symlink; after-run link sweep
+
+A sandbox can create any symlink in the owner directories it mounts read-write. Inside the sandbox a link to another
+owner's host path leads nowhere, but it stays on the host after the run, where host-side (root or owner-uid) processes
+walk those directories. Audited every one of them and changed the ones that could be led out of the owner:
+
+- `sys_image.merge_gradle`: the metadata store was copied with `copytree(symlinks=False)`, i.e. a planted link was
+  copied as its target's content into the owner's read-only Gradle tail; now links are left out. `merge_m2` refuses a
+  per-run cache whose path has a linked component (`cc/m2`, `cc/gradle/caches/modules-2`).
+- `sys_helper.op_fixown` and `agent_env.make_dirs_writable`: walk by directory file descriptors (`os.fwalk`) and change
+  entries relative to them, so a directory swapped for a link during the walk is never followed.
+- `owner_git.validate_unit_dir`: the index file is read with `O_NOFOLLOW`; sizes with `lstat`.
+- New `owners/link_sweep.py`: after each run, remove the links in the owner directory that lead out of it (relative
+  `..` escapes; absolute targets outside the owner and the caller's keep prefixes; `..` through a link), re-checked
+  right before unlink so a concurrent run's own links are never removed; one audit line per sweep. Deny mode for
+  directories that also hold user files.
+- `owner_helper.finish` takes `link_sweep` / `link_keep` (caller's absolute prefixes) and sweeps before the env
+  snapshot and the cold store; `cold_store.restore_snapshot(link_root=...)` sweeps a restored copy (restic restores a
+  link as the same link text).
+- Gate: `platform/tests/test_link_sweep.py` (every link shape toward a second owner; the other owner's fingerprint is
+  unchanged after each walker; concurrent run of the same owner keeps its links).
+
 ## platform 0.2.0 — per-owner concurrency slots; git store preparation under the owner lock
 
 - New `owners/owner_slots.py`: at most N runs of one owner hold a sandbox at the same time. A run takes a slot before

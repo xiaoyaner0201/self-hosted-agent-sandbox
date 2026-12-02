@@ -102,8 +102,17 @@ def restore_snapshot(
     target_dir: str,
     snapshot_id: str = "latest",
     restic_bin: str = "restic",
+    link_root: str | None = None,
+    link_keep: tuple[str, ...] = (),
 ) -> dict:
-    """Restore ``snapshot_id`` into empty ``target_dir``."""
+    """Restore ``snapshot_id`` into empty ``target_dir``.
+
+    restic stores a symlink as a link and restores the same link text (verified with restic 0.14).
+    A snapshot of an owner's directories may hold links a sandbox planted (to another owner's host paths) if it was
+    taken before the after-run link sweep. ``link_root``: the owner directory as it was backed up (absolute path);
+    after the restore every link under ``<target_dir>/<link_root>`` that leads out of that owner directory is removed
+    (owners/link_sweep.py, ``link_keep`` = the caller's allowed absolute prefixes; removals in the result and in
+    ``<target_dir>/.link-sweep.jsonl``). Without ``link_root`` nothing is checked and the result says so."""
     t0 = time.monotonic()
     pathlib.Path(target_dir).mkdir(parents=True, exist_ok=True)
     env = _restic_env(cfg, agent)
@@ -112,7 +121,17 @@ def restore_snapshot(
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     if res.returncode != 0:
         raise RuntimeError(f"restic restore failed ({res.returncode}): {res.stderr.strip()[:400]}")
-    return {"ok": True, "agent": agent, "snapshot_id": snapshot_id, "target": target_dir, "elapsed_ms": elapsed_ms}
+    out = {"ok": True, "agent": agent, "snapshot_id": snapshot_id, "target": target_dir, "elapsed_ms": elapsed_ms}
+    if link_root:
+        import link_sweep
+        restored = os.path.join(target_dir, link_root.lstrip("/"))
+        # judged against the owner dir where it now is, and where it was (absolute links to the owner's own path)
+        sw = link_sweep.sweep(restored, tuple(link_keep) + (link_root,),
+                              audit=os.path.join(target_dir, ".link-sweep.jsonl"), ref=f"restore:{snapshot_id}")
+        out["link_sweep"] = {k: sw.get(k) for k in ("links", "kept", "removed", "errors", "reason")}
+    else:
+        out["link_sweep"] = {"skipped": "no link_root: restored links not checked"}
+    return out
 
 
 def dir_sha256_manifest(root: str | pathlib.Path) -> dict[str, str]:
