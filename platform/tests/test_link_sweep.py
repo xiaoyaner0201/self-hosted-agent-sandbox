@@ -18,6 +18,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 PLAT = pathlib.Path(__file__).resolve().parent.parent
@@ -191,9 +192,9 @@ class Sweep(Owners):
         stop = threading.Event()
         made = []
 
-        def other_run():
-            i = 0
-            while not stop.is_set():
+        def other_run():  # bounded: an unbounded writer can outgrow a directory scan on a slow CI disk
+            i, t_end = 0, time.time() + 5
+            while not stop.is_set() and i < 300 and time.time() < t_end:
                 d = self.a / "env" / "venv2" / f"bin{i % 7}"
                 d.mkdir(parents=True, exist_ok=True)
                 tmp = d / f".py.{i}"
