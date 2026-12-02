@@ -424,6 +424,9 @@ def op_bundle(req: dict) -> dict:
 
 
 def op_fixown(req: dict) -> dict:
+    """Ownership back to the sandbox uid under the owner's env/ and shared/. Walks by directory file descriptors
+    (os.fwalk, never into a link) and changes each entry relative to its directory's descriptor without following it,
+    so a directory swapped for a link while this runs (another run of the same owner) is never walked through."""
     base = owner_dir(req)
     if base is None:
         return {"ok": False, "error": "bad owner"}
@@ -432,23 +435,27 @@ def op_fixown(req: dict) -> dict:
         top = os.path.join(base, sub)
         if os.path.islink(top) or not os.path.isdir(top):
             continue
-        for root, dirs, files in os.walk(top):
-            for name in dirs + files + ["."]:
-                p = os.path.normpath(os.path.join(root, name))
-                if name == "." and root != top:
-                    continue
+        for root, dirs, files, dfd in os.fwalk(top, follow_symlinks=False):
+            entries = [(None, os.fstat(dfd))] if root == top else []
+            for name in dirs + files:
                 try:
-                    st = os.lstat(p)
+                    entries.append((name, os.stat(name, dir_fd=dfd, follow_symlinks=False)))
                 except OSError:
                     continue
+            for name, st in entries:
                 seen += 1
-                if st.st_uid != UID or st.st_gid != UID:
-                    try:
-                        os.lchown(p, UID, UID)
-                        if len(fixed) < 200:
-                            fixed.append({"path": os.path.relpath(p, base), "uid": st.st_uid})
-                    except OSError:
-                        pass
+                if st.st_uid == UID and st.st_gid == UID:
+                    continue
+                try:
+                    if name is None:
+                        os.fchown(dfd, UID, UID)
+                    else:
+                        os.chown(name, UID, UID, dir_fd=dfd, follow_symlinks=False)
+                    if len(fixed) < 200:
+                        p = root if name is None else os.path.join(root, name)
+                        fixed.append({"path": os.path.relpath(p, base), "uid": st.st_uid})
+                except OSError:
+                    pass
     if fixed:
         log("fixown", owner=req.get("owner") or f"agent:{req.get('agent')}", fixed=len(fixed), sample=fixed[:5])
     return {"ok": True, "checked": seen, "fixed": len(fixed), "paths": fixed[:50]}

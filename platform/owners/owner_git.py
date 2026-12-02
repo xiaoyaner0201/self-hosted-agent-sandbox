@@ -235,7 +235,9 @@ def validate_unit_dir(layout: Layout, entry: pathlib.Path) -> str | None:
         if not md.is_file() or md.is_symlink():
             return f"missing {idx}"
         try:
-            err = validate_index(layout, name, md.read_text("utf-8"))
+            fd = os.open(md, os.O_RDONLY | os.O_NOFOLLOW)  # the work tree is sandbox-writable: no link swapped in
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                err = validate_index(layout, name, f.read(MAX_INDEX_BYTES + 1))
         except Exception as exc:  # noqa: BLE001
             return f"unreadable {idx}: {exc}"
         if err:
@@ -252,7 +254,7 @@ def validate_unit_dir(layout: Layout, entry: pathlib.Path) -> str | None:
                 return f"symlink file {rel}"
             if layout.allowed_subdirs and rel.as_posix() != idx and rel.parts[0] not in layout.allowed_subdirs:
                 return f"disallowed path {rel.as_posix()}"
-            if fp.stat().st_size > MAX_FILE_BYTES:
+            if fp.lstat().st_size > MAX_FILE_BYTES:
                 return f"file too large {rel.as_posix()}"
     return None
 

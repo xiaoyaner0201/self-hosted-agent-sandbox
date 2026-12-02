@@ -26,8 +26,9 @@ argument is ever handed to a shell. Same rule as the in-card root helper (sys_he
   sys-install   root install in the card's own sandbox (forwarded to the host root helper, which checks the Pod's
                 owner label) + the owner's package list record
   sys-list      the owner's package list and image
-  finish        after the card: ownership back to the sandbox uid, tail merge, image rebuild, store sweeps, env volume
-                audit/prune/snapshot, cold store, card dirs removed; appends the card's extension log
+  finish        after the card: ownership back to the sandbox uid, tail merge, image rebuild, store sweeps, links that
+                lead out of the owner dir removed (``link_sweep``/``link_keep``), env volume audit/prune/snapshot, cold
+                store, card dirs removed; appends the card's extension log
   gc            card dirs older than the TTL that no running Pod uses
   admit         one poll of the host admission service (bound to 127.0.0.1 on the sandbox host)
   admin         agent_reset.py sub-commands (store-rollback, store-freeze/-unfreeze, sys-image, sys-pkg; not reset),
@@ -113,6 +114,18 @@ def _str(req: dict, key: str, rx: re.Pattern, required: bool = True) -> str:
     if not isinstance(v, str) or (v and not rx.match(v)) or (required and not v):
         raise Bad(f"bad {key}")
     return v
+
+
+KEEP_RE = re.compile(r"^/[A-Za-z0-9._/-]{0,200}$")
+
+
+def _paths(req: dict, key: str) -> tuple[str, ...]:
+    """A short list of absolute path prefixes the caller passes (no "..")."""
+    v = req.get(key) or []
+    if not isinstance(v, list) or len(v) > 64 or not all(isinstance(x, str) and KEEP_RE.match(x) and "/../" not in x + "/"
+                                                         for x in v):
+        raise Bad(f"bad {key}")
+    return tuple(v)
 
 
 def _flag(req: dict, key: str) -> bool:
@@ -401,6 +414,18 @@ def op_finish(req: dict, payload: bytes) -> dict:
         except Exception as exc:  # noqa: BLE001
             sys_image.alert(odir, who, "rebuild_error", error=str(exc)[:400])
             log("sys_image_error", error=str(exc)[:400])
+
+    # 3b. links that lead out of the owner dir (a sandbox may plant them; never followed, removed before snapshots).
+    # ``link_keep``: the caller's absolute prefixes that mean something inside its sandboxes (image dirs, its mounts).
+    if req.get("link_sweep"):
+        import link_sweep
+        try:
+            sw = link_sweep.sweep(odir, _paths(req, "link_keep") + (str(odir), os.path.realpath(odir)),
+                                  audit=odir / "env-state" / "link-sweep.jsonl", ref=card_ref)
+            done["link_sweep"] = {k: v for k, v in sw.items() if k != "removed_entries"}
+            log("link_sweep", **done["link_sweep"], sample=sw.get("removed_entries", [])[:5])
+        except Exception as exc:  # noqa: BLE001
+            log("link_sweep_error", error=str(exc)[:300])
 
     # 4. env volume: audit, usage, prune over quota, daily snapshot
     envp = odir / "env"

@@ -32,6 +32,7 @@ GATES = [
     ("platform/test_gateway", ["platform/tests/test_gateway.py"], False),
     ("platform/test_owner_git", ["platform/tests/test_owner_git.py"], False),
     ("platform/test_owner_slots", ["platform/tests/test_owner_slots.py"], False),
+    ("platform/test_link_sweep", ["platform/tests/test_link_sweep.py"], False),
     ("platform/test_pack", ["tools/test_pack.py"], False),
 ]
 

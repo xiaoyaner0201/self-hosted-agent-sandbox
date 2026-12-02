@@ -33,6 +33,7 @@ Everything an owner (`owner=<kind>:<id>`, e.g. `agent:dev1`, `temporal:nightly-b
 | `sys_image.py` | per-owner system packages: package list (audit trail), layer on the current image or rebuild from the base, pointer + rollback; merge of per-run Maven/Gradle caches into the owner's read-only tails |
 | `cold_store.py` | restic per owner to any S3-compatible store |
 | `owner_git.py` | per-owner git store: one repository of named units per owner and store, single-unit commits (`prepare` and `ensure_repo_locked` hold the per-owner flock, so first runs started together do not race `git init`), sweep of changes that bypassed the commit path, freeze, cross-sandbox O_EXCL lock. What a unit is (name rule, index file, frontmatter keys, growth cap, sub-directories, commit tag, author domain) is the caller's `Layout`, passed in or registered in `SANDBOX_STORE_LAYOUTS` |
+| `link_sweep.py` | after each run: remove the symlinks in the owner dir that lead out of it (relative `..` escapes, absolute targets outside the owner and outside the caller's keep prefixes, `..` through a link); fd-relative walk, never follows, re-checks before unlink, one audit line per sweep. Deny mode for directories that also hold user files (a reused work tree): only links into the caller's denied roots go. Also run after a cold-store restore (`restore_snapshot(link_root=...)`) |
 | `owner_slots.py` | per-owner concurrency: at most N runs of one owner hold a sandbox at once; more runs wait before anything is created (flock'ed slot files under the owner dir, freed by the kernel when a holder dies). Limit spec: an int or `{"<id>": n, "*": n}` |
 | `agent_reset.py` | operator CLI: reset env/shared (keeps git stores), `store-rollback` / `store-freeze` / `store-unfreeze`, `sys-image show/rollback/rebuild`, `sys-pkg remove` |
 | `owner_migrate.py` | one-off move of legacy `<data>/<id>` directories into the owner layout |
@@ -62,5 +63,6 @@ caller (`request(req) -> (req, tag)`, `response(res, tag) -> res`).
 `platform/tests/` (offline, in `.github/ci/run_gates.py`): `test_gateway.py` (a minimal non-default adapter on the
 core: identity, credential stripping, revoke, alias, audit fields, keep-alive after refusal, streaming, Git boundary;
 admission namespace + fail-open), `test_owner_git.py` (layouts as data, refusals, freeze, sweep, lock, registry),
-`test_layering.py` (imports only stdlib / platform / SDK; no caller-specific names in code; no private addresses or
+`test_link_sweep.py` (after-run link sweep and the no-follow rule of every host-side walker, against a second owner's
+fingerprint), `test_layering.py` (imports only stdlib / platform / SDK; no caller-specific names in code; no private addresses or
 personal domains anywhere in `platform/`).

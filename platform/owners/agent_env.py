@@ -209,11 +209,14 @@ def _linked_component(env: pathlib.Path, rel: str) -> pathlib.Path | None:
 
 
 def make_dirs_writable(root: pathlib.Path) -> None:
-    """u+w on every real directory under root (go/pkg/mod is read-only by design). os.walk does not follow links."""
-    for r, _dirs, _files in os.walk(root):
+    """u+w on every real directory under root (go/pkg/mod is read-only by design). Walks by directory file
+    descriptors (os.fwalk, never into a link) and changes each directory through its own descriptor, so a directory
+    swapped for a link meanwhile is never followed."""
+    if pathlib.Path(root).is_symlink():
+        return
+    for _r, _dirs, _files, dfd in os.fwalk(root, follow_symlinks=False):
         try:
-            if not os.path.islink(r):
-                os.chmod(r, os.stat(r, follow_symlinks=False).st_mode | 0o200)
+            os.fchmod(dfd, os.fstat(dfd).st_mode | 0o200)
         except OSError:
             pass
 
