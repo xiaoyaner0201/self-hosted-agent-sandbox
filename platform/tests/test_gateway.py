@@ -208,6 +208,20 @@ class GatewayCore(unittest.TestCase):
         st, _, _ = self.req("GET", "/git/org/repo.git/info/refs?service=git-upload-pack", headers={"Authorization": f"Basic {auth}"})
         self.assertEqual((st, _Up.seen[-1]["auth"]), (200, "Basic " + base64.b64encode(b"ci:FORGE-SECRET-1").decode()))
 
+    def test_gitlab_project_without_dot_git(self):
+        # GitLab would 301 <project>/info/refs to an absolute URL; the gateway asks for <project>.git itself
+        auth = base64.b64encode(f"x:{self.rk}".encode()).decode()
+        with mock.patch.dict(os.environ, {"SANDBOX_GIT_FORGE": "gitlab"}):
+            st, _, _ = self.req("GET", "/git/grp/sub/proj/info/refs?service=git-upload-pack",
+                                headers={"Authorization": f"Basic {auth}"})
+            self.assertEqual((st, _Up.seen[-1]["path"]), (200, "/forge/grp/sub/proj.git/info/refs?service=git-upload-pack"))
+            st, _, _ = self.req("GET", "/git/grp/proj.git/info/refs?service=git-upload-pack",
+                                headers={"Authorization": f"Basic {auth}"})
+            self.assertEqual(_Up.seen[-1]["path"], "/forge/grp/proj.git/info/refs?service=git-upload-pack")
+        st, _, _ = self.req("GET", "/git/org/repo/info/refs?service=git-upload-pack", headers={"Authorization": f"Basic {auth}"})
+        self.assertEqual(_Up.seen[-1]["path"], "/forge/org/repo/info/refs?service=git-upload-pack", "default dialect: as sent")
+
+
 class Admission(unittest.TestCase):
     def test_namespace_passed_and_failopen(self):
         seen = []

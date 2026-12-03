@@ -20,6 +20,8 @@ Two forge API dialects, picked by SANDBOX_GIT_FORGE (default ``v1``):
           addressed by its numeric id or URL-encoded path (``%2F``); writes = open a merge request, edit its
           title/description, add a note to a merge request or an issue. Merge, approve, tags, releases, file writes,
           branch create/delete, settings stay refused (the forge's own protected-branch rules still apply on top).
+          Smart-HTTP paths without ``.git`` are sent upstream with it (``upstream_path``): GitLab would answer a 301
+          to an absolute URL the sandbox cannot reach.
 """
 from __future__ import annotations
 
@@ -128,6 +130,27 @@ def _gitlab_reason(method: str, path: str, query: str, body: dict | None) -> str
     if "/releases" in path or "/repository/tags" in path:
         return "release_or_tag"
     return "write_not_allowed"
+
+
+GL_SMART = re.compile(r"^(?P<repo>(?:/[^/?]+){2,8}?)(?P<tail>/(?:info/refs|git-upload-pack|git-receive-pack))$")
+
+
+def upstream_path(rest: str) -> str:
+    """The path to send upstream for an allowed /git/ request (path after the agent segment, query kept).
+
+    GitLab answers a smart-HTTP request for ``<project>/info/refs`` (no ``.git``) with a 301 to the absolute
+    ``https://<host>/<project>.git/info/refs``; a sandbox that can only reach the gateway cannot follow that. In the
+    gitlab dialect the gateway therefore asks for ``<project>.git/...`` itself. Everything else (REST, the v1 dialect,
+    paths that already end in ``.git``) is returned unchanged."""
+    if forge() != "gitlab":
+        return rest
+    path, sep, query = rest.partition("?")
+    if any(x in path for x in ("..", "//", "%", "\\")):
+        return rest
+    m = GL_SMART.match(path)
+    if not m or m.group("repo").endswith(".git") or not GL_GIT_PATH.match(path):
+        return rest
+    return m.group("repo") + ".git" + m.group("tail") + sep + query
 
 
 def parse_receive_commands(buf: bytes) -> tuple[list[tuple[str, str, str]] | None, int]:
