@@ -48,6 +48,7 @@ Everything an owner (`owner=<kind>:<id>`, e.g. `agent:dev1`, `temporal:nightly-b
 | `SANDBOX_IMAGE_LABEL_NS` | `org.agent-sandbox` | OCI label namespace of per-owner images |
 | `SANDBOX_STORE_LAYOUTS` | unset | JSON (or a path to it) of the git-store layouts the operator CLI and the owner helper know; `_aliases` maps older operator command names |
 | `SANDBOX_GIT_POLICY`, `SANDBOX_GIT_PROTECTED` | on, built-in list | Git boundary |
+| `SANDBOX_GIT_FORGE` | `v1` (owner/repo, `/api/v1`) | `gitlab`: nested groups, `/api/v4` merge requests and notes |
 | `SANDBOX_ADMIT_FAILOPEN_S` | 20 | admission fail-open delay |
 | `SANDBOX_POD_LEASE`, `SANDBOX_POD_LEASE_EVERY` | on, 30 | holder lease |
 | `SANDBOX_SYS_*` | | per-owner image limits and the host root helper socket |
