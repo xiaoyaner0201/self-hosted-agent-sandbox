@@ -30,6 +30,7 @@ GATES = [
     # platform/ (sandbox platform services, separate package and version): its own offline gates
     ("platform/test_layering", ["platform/tests/test_layering.py"], False),
     ("platform/test_gateway", ["platform/tests/test_gateway.py"], False),
+    ("platform/test_git_policy", ["platform/tests/test_git_policy.py"], False),
     ("platform/test_owner_git", ["platform/tests/test_owner_git.py"], False),
     ("platform/test_owner_slots", ["platform/tests/test_owner_slots.py"], False),
     ("platform/test_link_sweep", ["platform/tests/test_link_sweep.py"], False),

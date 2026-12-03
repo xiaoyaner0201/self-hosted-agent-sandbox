@@ -1,5 +1,15 @@
 # Changelog
 
+## platform 0.2.2 — GitLab dialect for the Git boundary
+
+`SANDBOX_GIT_FORGE=gitlab` switches `git_policy` to a GitLab forge: smart-HTTP paths with nested groups
+(`/<group>/<subgroup>/.../<project>[.git]/…`, 2–8 segments), REST under `/api/v4` with the project as a numeric id or the
+URL-encoded full path (`%2F`, the only escape accepted). Allowed writes: open a merge request (fixed key set, no
+`merge_when_pipeline_succeeds`), edit its title/description, add a note to a merge request or an issue. Merge, approve,
+rebase, tags, releases, file writes, branch API, project settings, admin and user writes are refused. Push rules
+(feature branches only, no tags/deletes/protected branches) are shared with the default dialect, which is unchanged.
+New gate `platform/tests/test_git_policy.py`.
+
 ## platform 0.2.1 — host-side walkers never follow a sandbox-planted symlink; after-run link sweep
 
 A sandbox can create any symlink in the owner directories it mounts read-write. Inside the sandbox a link to another

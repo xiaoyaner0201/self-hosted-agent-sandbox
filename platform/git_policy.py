@@ -13,6 +13,13 @@ may do there, because a collaborator token can also merge, tag, publish releases
 
 SANDBOX_GIT_POLICY=off turns the table off (the token's own permissions only). SANDBOX_GIT_PROTECTED is a
 comma-separated list of extra protected branch patterns (fnmatch).
+
+Two forge API dialects, picked by SANDBOX_GIT_FORGE (default ``v1``):
+  v1      repositories are ``<owner>/<repo>``; REST under /api/v1 (pulls, issue comments, reviews)
+  gitlab  repositories are ``<group>/<subgroup>/.../<project>`` (nested groups); REST under /api/v4 with the project
+          addressed by its numeric id or URL-encoded path (``%2F``); writes = open a merge request, edit its
+          title/description, add a note to a merge request or an issue. Merge, approve, tags, releases, file writes,
+          branch create/delete, settings stay refused (the forge's own protected-branch rules still apply on top).
 """
 from __future__ import annotations
 
@@ -30,6 +37,24 @@ API_WRITES = [
     ("POST", re.compile(rf"^{REPO}/pulls/[1-9][0-9]*/reviews$"), None),
 ]
 DEFAULT_PROTECTED = ("main", "master", "develop", "dev", "release/*", "hotfix/*")
+
+# GitLab (SANDBOX_GIT_FORGE=gitlab): nested groups in the smart-HTTP path; REST v4 with a numeric project id or the
+# URL-encoded full path (%2F between segments; only that escape is accepted, decoded before any other check).
+GL_SEG = r"[A-Za-z0-9_.][A-Za-z0-9_.-]*"
+GL_GIT_PATH = re.compile(rf"^(/{GL_SEG}){{2,8}}?(\.git)?/(info/refs|git-upload-pack|git-receive-pack)$")
+GL_PROJECT = rf"/api/v4/projects/(?:[0-9]+|{GL_SEG}(?:%2F{GL_SEG}){{1,7}})"
+GL_API_WRITES = [
+    ("POST", re.compile(rf"^{GL_PROJECT}/merge_requests$"),
+     {"source_branch", "target_branch", "title", "description", "remove_source_branch", "squash", "draft",
+      "labels", "assignee_id", "reviewer_ids"}),
+    ("PUT", re.compile(rf"^{GL_PROJECT}/merge_requests/[1-9][0-9]*$"), {"title", "description"}),
+    ("POST", re.compile(rf"^{GL_PROJECT}/merge_requests/[1-9][0-9]*/notes$"), {"body"}),
+    ("POST", re.compile(rf"^{GL_PROJECT}/issues/[1-9][0-9]*/notes$"), {"body"}),
+]
+
+
+def forge() -> str:
+    return "gitlab" if os.environ.get("SANDBOX_GIT_FORGE", "").strip().lower() == "gitlab" else "v1"
 
 
 def enabled() -> bool:
@@ -49,6 +74,8 @@ def request_reason(method: str, rest: str, body: dict | None = None) -> str | No
     """Denial code for a /git/ request (path after the agent segment), or None when allowed. Push commands are
     checked separately (push_reason) once their pkt-lines have been read."""
     path, _, query = rest.partition("?")
+    if forge() == "gitlab":
+        return _gitlab_reason(method, path, query, body)
     if ".." in path or "//" in path or "%" in path:
         return "path"
     if GIT_PATH.match(path):
@@ -69,6 +96,36 @@ def request_reason(method: str, rest: str, body: dict | None = None) -> str | No
     if re.search(r"/pulls/[0-9]+/merge$", path):
         return "merge_via_queue"
     if "/releases" in path or "/tags" in path:
+        return "release_or_tag"
+    return "write_not_allowed"
+
+
+def _gitlab_reason(method: str, path: str, query: str, body: dict | None) -> str | None:
+    if ".." in path or "//" in path or "\\" in path:
+        return "path"
+    # the only escape allowed is %2F inside a /api/v4/projects/<encoded path> segment
+    if "%" in path.replace("%2F", ""):
+        return "path"
+    if GL_GIT_PATH.match(path):
+        if path.endswith("/info/refs"):
+            return None if method in ("GET", "HEAD") and query.startswith("service=git-") else "git_method"
+        return None if method == "POST" else "git_method"
+    if "%" in path and not re.match(rf"^{GL_PROJECT}(/|$)", path):
+        return "path"
+    if not path.startswith("/api/v4/"):
+        return "not_api"
+    if path.startswith("/api/v4/admin") or path.startswith("/api/v4/users") and method not in ("GET", "HEAD"):
+        return "admin"
+    if method in ("GET", "HEAD"):
+        return None
+    for m, rx, keys in GL_API_WRITES:
+        if method == m and rx.match(path):
+            if keys is not None and not (isinstance(body, dict) and set(body) <= keys):
+                return "payload"
+            return None
+    if re.search(r"/merge_requests/[0-9]+/(merge|approve|unapprove|rebase)$", path):
+        return "merge_via_queue"
+    if "/releases" in path or "/repository/tags" in path:
         return "release_or_tag"
     return "write_not_allowed"
 
