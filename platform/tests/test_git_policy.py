@@ -36,6 +36,9 @@ class V1Forge(unittest.TestCase):
         self.assertEqual(r("GET", "/a/b/c/repo.git/info/refs?service=git-upload-pack"), "not_api")
         self.assertEqual(r("GET", "/api/v4/projects/1"), "not_api")
         self.assertEqual(r("GET", "/lab/r%2e.git/info/refs?service=git-upload-pack"), "path")
+        # Gitea takes both forms itself: the path goes upstream as sent
+        self.assertEqual(git_policy.upstream_path("/lab/repo/info/refs?service=git-upload-pack"),
+                         "/lab/repo/info/refs?service=git-upload-pack")
 
 
 class GitLab(unittest.TestCase):
@@ -88,6 +91,17 @@ class GitLab(unittest.TestCase):
         self.assertEqual(r("GET", "/g/../h/p.git/info/refs?service=git-upload-pack"), "path")
         self.assertEqual(r("GET", "/g//p.git/info/refs?service=git-upload-pack"), "path")
         self.assertEqual(r("GET", "/g%2Fp.git/info/refs?service=git-upload-pack"), "path")
+
+    def test_upstream_path_adds_dot_git(self):
+        # GitLab 301s <project>/info/refs to an absolute <project>.git URL the sandbox cannot reach
+        u = git_policy.upstream_path
+        self.assertEqual(u("/g/proj/info/refs?service=git-upload-pack"), "/g/proj.git/info/refs?service=git-upload-pack")
+        self.assertEqual(u("/acme/platform/agents/demo/git-upload-pack"), "/acme/platform/agents/demo.git/git-upload-pack")
+        self.assertEqual(u("/g/proj/git-receive-pack"), "/g/proj.git/git-receive-pack")
+        for same in ("/g/proj.git/info/refs?service=git-upload-pack", "/acme/a/b.git/git-receive-pack",
+                     f"{P}/merge_requests", "/api/v4/projects/42", "/one/info/refs?service=git-upload-pack",
+                     "/g/../h/p/info/refs?service=git-upload-pack", "/g%2Fp/info/refs?service=git-upload-pack"):
+            self.assertEqual(u(same), same, same)
 
     def test_push_rules_are_shared(self):
         z, a = "0" * 40, "a" * 40

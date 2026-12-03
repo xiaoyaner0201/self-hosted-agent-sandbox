@@ -1,5 +1,14 @@
 # Changelog
 
+## platform 0.2.3 — GitLab: project paths without `.git`
+
+GitLab answers a smart-HTTP request for `<project>/info/refs` (no `.git`) with a 301 to the absolute
+`https://<host>/<project>.git/info/refs`. A sandbox that can reach only the gateway cannot follow it, so
+`git clone https://<forge>/<group>/<project>` failed while the `.git` form worked. In the gitlab dialect the gateway now
+sends `<project>.git/...` upstream itself (`git_policy.upstream_path`, applied in `relay` for the `git` route): clone,
+fetch and push work with both forms. Policy checks still run on the path the sandbox sent; REST paths, paths with
+escapes or traversal, and the default (v1) dialect are forwarded unchanged.
+
 ## platform 0.2.2 — GitLab dialect for the Git boundary
 
 `SANDBOX_GIT_FORGE=gitlab` switches `git_policy` to a GitLab forge: smart-HTTP paths with nested groups

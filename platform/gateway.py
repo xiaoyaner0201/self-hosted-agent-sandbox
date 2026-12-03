@@ -680,6 +680,10 @@ class Gateway:
                 conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
                 conn = conn_cls(up.hostname, up.port, timeout=900)
                 status, bytes_out, tokens = 502, 0, None
+                if kind == "git":
+                    # gitlab dialect: <project>/info/refs -> <project>.git/info/refs (the forge would 301 to an
+                    # absolute URL the sandbox cannot reach); unchanged otherwise (git_policy.upstream_path)
+                    rest = git_policy.upstream_path(rest)
                 try:
                     target_path = up.path.rstrip("/") + rest
                     self._send_upstream(conn, target_path, {**hdr, "Host": up.netloc}, pieces)
