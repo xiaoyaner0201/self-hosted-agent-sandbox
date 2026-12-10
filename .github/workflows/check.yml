@@ -15,7 +15,9 @@ concurrency:
 jobs:
   check:
     name: check
-    runs-on: ubuntu-latest
+    # ubuntu-24.04, not ubuntu-latest: from 26.04 the image ships uutils coreutils, and the ported sync
+    # suites need GNU tar/find/touch/xargs; run_gates.py would skip them. The step below fails if they skip.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,7 +30,9 @@ jobs:
             3.10
             3.12
       - name: Offline gates on Python 3.12 (SDK core, golden Pod manifests, lifecycle, drivers, ported sync, platform)
-        run: python .github/ci/run_gates.py
+        run: python .github/ci/run_gates.py | tee "$RUNNER_TEMP/gates.txt"
+      - name: No gate may be skipped on the CI runner
+        run: "! grep '^SKIP' \"$RUNNER_TEMP/gates.txt\""
       - name: Offline gates on Python 3.10
         run: python3.10 .github/ci/run_gates.py
       - name: SDK and platform tarballs are reproducible

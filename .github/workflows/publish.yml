@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       pypi: ${{ steps.version.outputs.pypi }}
@@ -76,7 +76,12 @@ jobs:
             || echo "Release $TAG. See CHANGELOG.md." > notes.md
           flags=(--verify-tag --title "$TAG" --notes-file notes.md)
           [ "$STABLE" = true ] || flags+=(--prerelease)
-          gh release create "$TAG" "${flags[@]}" out/dist/* out/pack/*
+          # A rerun after a later job failed finds the release already there: refresh its assets instead.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber out/dist/* out/pack/*
+          else
+            gh release create "$TAG" "${flags[@]}" out/dist/* out/pack/*
+          fi
 
   publish:
     needs: [build, github-release]
