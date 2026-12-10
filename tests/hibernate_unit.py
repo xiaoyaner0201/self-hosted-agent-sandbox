@@ -132,6 +132,19 @@ class HibernateTests(unittest.TestCase):
         t.join()
         self.assertIsNotNone(self.sb.resume(wait=10, poll=0.05))
 
+    def test_next_command_resumes_a_suspended_sandbox(self):
+        self.assertTrue(self.sb.suspend())
+        r = self.sb.execute("printf hi")
+        self.assertEqual((r["returncode"], r["output"]), (0, "hi"), r)
+        self.assertEqual(self.st()["mode"], "Running")
+
+    def test_each_command_renews_the_claim(self):
+        calls = []
+        self.sb._drv.renew = lambda: calls.append(1)
+        for _ in range(3):
+            self.sb.execute("true")
+        self.assertGreaterEqual(len(calls), 3, "one renewal per command, before the keepalive's first tick")
+
     def test_other_drivers_do_not_suspend(self):
         real = self.sb._driver
         self.sb._driver = type("D", (), {"name": "pod"})()

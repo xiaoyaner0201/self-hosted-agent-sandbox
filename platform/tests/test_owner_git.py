@@ -59,6 +59,26 @@ class Commit(Base):
         self.assertEqual(owner_git.commit_unit(self.repo, "nightly", "build-cache", "RUN-1", "t1", NOTES)["status"],
                          "no_changes")
 
+    def test_absent_unit_never_commits_other_units(self):
+        self.write("other-unit")
+        before = git(self.repo, "rev-parse", "HEAD")
+        r = owner_git.commit_unit(self.repo, "nightly", "absent-unit", "RUN-1", "t1", NOTES)
+        self.assertEqual(r["status"], "no_changes", r)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), before)
+        self.assertIn("other-unit/", git(self.repo, "status", "--porcelain", "--untracked-files=all"))
+
+    def test_plain_git_trusts_the_repo_like_git(self):
+        # root + a work tree chowned to the sandbox uid: both helpers must pass safe.directory for this repo
+        import unittest.mock as um
+        seen = []
+        real = owner_git.subprocess.run
+        def spy(argv, *a, **k):
+            seen.append(argv)
+            return real(argv, *a, **k)
+        with um.patch.object(owner_git.subprocess, "run", spy):
+            owner_git.head(self.repo)
+        self.assertIn(f"safe.directory={self.repo}", seen[-1])
+
     def test_refusals_restore_the_tree(self):
         self.assertEqual(owner_git.commit_unit(self.repo, "nightly", "Bad_Name", "R", "t", NOTES)["status"], "bad_name")
         self.write("no-summary", summary=None)
@@ -150,6 +170,15 @@ class Prepare(unittest.TestCase):
         self.assertEqual(res, ["ok"] * len(res), res)
         self.assertEqual(git(repo, "log", "-1", "--format=%ae"), "nightly@example.invalid")
         self.assertEqual(owner_git.ensure_repo_locked(repo, "nightly", NOTES), git(repo, "rev-parse", "HEAD"))
+
+
+class SysPackages(unittest.TestCase):
+    def test_partial_failure_keeps_installed_packages_for_replay(self):
+        import sys_image
+        root = pathlib.Path(tempfile.mkdtemp())
+        sys_image.record(root, "c1", "t1", "p1", ["curl", "broken=1.0"],
+                         {"ok": False, "installed": {"curl": "8.0"}, "secs": 1})
+        self.assertEqual(sys_image.desired(root), ["curl"])
 
 
 class Registry(unittest.TestCase):

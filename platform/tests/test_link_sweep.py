@@ -346,6 +346,16 @@ class OwnerHelperFinish(Owners):
         self.assertNotIn("link_sweep", res)
         self.assertTrue((self.a / "env/abs-file").is_symlink())
 
+    def test_prepare_refused_while_reset_marker_stays(self):
+        oh = self._helper()
+        (self.a / "env-state").mkdir(parents=True, exist_ok=True)
+        (self.a / "env-state" / "resetting").write_text("x")
+        res = oh.op_prepare({"owner": "agent:alpha", "card": "c9", "card_ref": "CARD-9", "task": "t9",
+                             "base_image": "registry.example/base:1", "reset_wait_s": 0}, b"")
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res.get("status"), "resetting")
+        self.assertFalse((self.a / "cards" / "c9" / "env-gate-passed").exists())
+
     def test_bad_keep_refused(self):
         oh = self._helper()
         for bad in (["relative"], ["/a/../b"], ["/x"] * 65, "notalist"):

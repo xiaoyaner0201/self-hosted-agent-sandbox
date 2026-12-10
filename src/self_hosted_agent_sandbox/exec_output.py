@@ -150,10 +150,21 @@ class KubectlExec:
         return rc
 
     def communicate(self, input=None, timeout: float | None = None) -> tuple[str, None]:
-        """Like Popen.communicate with stderr merged: (all output, None). Input goes through stdin_data."""
-        out = self.stdout.read()
-        self.wait(timeout=timeout)
-        return out, None
+        """Like Popen.communicate with stderr merged: (all output, None). Input goes through stdin_data.
+        ``timeout`` bounds the whole call (draining included) and raises subprocess.TimeoutExpired."""
+        if timeout is None:
+            out = self.stdout.read()
+            self.wait()
+            return out, None
+        deadline = time.monotonic() + timeout
+        chunks: list[str] = []
+        reader = threading.Thread(target=lambda: chunks.append(self.stdout.read()), daemon=True)
+        reader.start()
+        reader.join(max(0.0, deadline - time.monotonic()))
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(self._proc.args, timeout)
+        self.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return "".join(chunks), None
 
     def kill(self) -> None:
         self._proc.kill()
