@@ -186,7 +186,7 @@ class Lease:
 
 def _lease_var(name: str) -> str:
     # Hex of the full name: always a valid env key, and distinct names never share one (foo-bar vs foo_bar).
-    return "AGENT_ENV_LEASE_" + name.encode().hex()
+    return "AGENT_ENV_LEASE_" + os.fsencode(name).hex()  # fsencode: undecodable bytes (surrogateescape) too
 
 
 def lease_held(name: str) -> bool:

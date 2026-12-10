@@ -455,7 +455,7 @@ class AgentEnvVenvLease(unittest.TestCase):
     def test_lease_env_keys_are_distinct_and_valid(self):
         mod = self._mod()
         self.assertNotEqual(mod._lease_var("foo-bar"), mod._lease_var("foo_bar"))
-        for name in ("python", "a=b", "node-global", "x y"):
+        for name in ("python", "a=b", "node-global", "x y", os.fsdecode(b"bad\xff")):
             key = mod._lease_var(name)
             self.assertRegex(key, r"^[A-Z_][A-Za-z0-9_]*$")
             with unittest.mock.patch.dict(os.environ, {key: "v"}):
