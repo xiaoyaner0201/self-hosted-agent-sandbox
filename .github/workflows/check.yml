@@ -1,21 +1,39 @@
 name: check
-# Offline gates for every pull request, whatever its target branch. Runs on GitHub runners and in
-# self-hosted act runners alike (no Docker daemon or cluster needed). The gate list is in
-# .github/ci/run_gates.py; Docker transport gates are in ci.yml, the live-cluster canary in k3s-canary.yml.
+# The required check for every pull request: branch rules on main and develop require the `check` job.
+# Offline gates only (no Docker daemon, no cluster), so it also runs in self-hosted act runners. The gate
+# list is in .github/ci/run_gates.py; Docker transport gates are in ci.yml, the live-cluster canary in
+# k3s-canary.yml.
 on:
   pull_request:
+  push:
+    branches: [develop]
 permissions:
   contents: read
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   check:
+    name: check
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - name: Offline gates (routing, core, golden Pod manifests, lifecycle, checkpoints, drivers, ported sync suites)
+          # Lowest supported version (pyproject requires-python) first, the default python last.
+          python-version: |
+            3.10
+            3.12
+      - name: Offline gates on Python 3.12 (SDK core, golden Pod manifests, lifecycle, drivers, ported sync, platform)
         run: python .github/ci/run_gates.py
+      - name: Offline gates on Python 3.10
+        run: python3.10 .github/ci/run_gates.py
+      - name: SDK and platform tarballs are reproducible
+        run: |
+          python tools/pack.py --out "$RUNNER_TEMP/pack-a"
+          python tools/pack.py --out "$RUNNER_TEMP/pack-b"
+          diff "$RUNNER_TEMP/pack-a/SHA256SUMS" "$RUNNER_TEMP/pack-b/SHA256SUMS"
+          cat "$RUNNER_TEMP/pack-a/SHA256SUMS"

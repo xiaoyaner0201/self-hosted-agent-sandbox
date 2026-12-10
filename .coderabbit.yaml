@@ -1,0 +1,89 @@
+# CodeRabbit review settings for self-hosted-agent-sandbox.
+# Schema: https://coderabbit.ai/integrations/schema.v2.json
+#
+# Role in the flow: CodeRabbit is a reviewer, not the gate. The merge gate is the required GitHub Actions
+# check `check` (offline gates, .github/ci/run_gates.py) plus an approving review. CodeRabbit's own
+# check run is informational; its findings are answered in the PR before merge.
+language: en-US
+tone_instructions: >-
+  Be direct and specific. Point to the exact line and say what breaks and for which caller.
+  Skip style nits that ruff or the gates already cover.
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  changed_files_summary: true
+  review_status: true
+  fail_commit_status: false
+  auto_review:
+    enabled: true
+    drafts: false
+    # main is the default branch; develop collects features before a release.
+    base_branches:
+      - develop
+      - "release/.*"
+  path_filters:
+    - "!dist/**"
+    - "!**/*.tar.gz"
+    - "!tests/golden/*.json"
+  path_instructions:
+    - path: "src/self_hosted_agent_sandbox/**"
+      instructions: |
+        Public SDK. Flag any change to existing public signatures, return shapes or CLI flags that is not
+        additive; existing `Sandbox(...)` callers and `{output, returncode}` results must keep working.
+        A sandbox must never receive host credentials: env passed into a Pod goes through the allowlist,
+        secret-looking names stay refused unless explicitly listed. Pull-back (sandbox -> host) must stay
+        bounded (bytes, members, deadline) and fail closed on type conflicts.
+    - path: "platform/**"
+      instructions: |
+        Host-side services and in-sandbox tools. Standard library only, Python 3.10+. No caller-specific
+        names (agent products, orchestrators, memory services) and no private addresses or personal
+        domains anywhere: platform/tests/test_layering.py enforces this, do not weaken it.
+        Anything that walks an owner directory on the host must not follow symlinks planted by a sandbox
+        (use lstat / O_NOFOLLOW / fd-relative walks). The egress gateway is the only place upstream
+        credentials exist; check that no new path forwards them into a sandbox or into logs.
+    - path: "platform/git_policy.py"
+      instructions: |
+        Security boundary. A sandbox may fetch and push feature branches only: no merge, approve, tags,
+        releases, file writes through the API, branch API, settings, or pushes to protected branches.
+        Any newly allowed path needs a test in platform/tests/test_git_policy.py that also proves the
+        neighbouring forbidden paths stay refused.
+    - path: "cluster/**"
+      instructions: |
+        Cluster setup and RBAC. Keep RBAC minimal; flag any new verb or resource and ask why it is needed.
+    - path: ".github/**"
+      instructions: |
+        CI definitions. Third-party actions are pinned to a full commit SHA with the version in a comment.
+        Workflows default to `contents: read`; only the PyPI publish job gets `id-token: write`.
+        Never use `pull_request_target` or check out untrusted PR code with write tokens.
+    - path: "tests/**"
+      instructions: |
+        Tests must not need a cluster or network unless they are listed as live tests (k3s_canary).
+        A new offline test file must be added to .github/ci/run_gates.py, otherwise CI never runs it.
+  tools:
+    ruff:
+      enabled: true
+    shellcheck:
+      enabled: true
+    actionlint:
+      enabled: true
+    zizmor:
+      enabled: true
+    gitleaks:
+      enabled: true
+    yamllint:
+      enabled: true
+    markdownlint:
+      enabled: false
+    languagetool:
+      enabled: false
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  learnings:
+    scope: local

@@ -22,13 +22,19 @@ jobs:
     runs-on: [self-hosted, k3s-canary]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Canary (KUBECONFIG comes from the runner environment, never from the repository)
+        env:
+          # Inputs go through env, never spliced into the script text.
+          CANARY_IMAGE: ${{ inputs.image }}
+          CANARY_RUNTIME_CLASS: ${{ inputs.runtime_class }}
+          CANARY_NAMESPACE: ${{ inputs.namespace }}
         run: |
-          python3 tests/k3s_canary.py --image "${{ inputs.image }}" \
-            --runtime-class "${{ inputs.runtime_class }}" --namespace "${{ inputs.namespace }}" \
+          case "$CANARY_NAMESPACE" in shas-canary*) ;; *) echo "namespace must start with shas-canary"; exit 1;; esac
+          python3 tests/k3s_canary.py --image "$CANARY_IMAGE" \
+            --runtime-class "$CANARY_RUNTIME_CLASS" --namespace "$CANARY_NAMESPACE" \
             --report "$RUNNER_TEMP/k3s-canary.json"
       - name: Report
         if: always()

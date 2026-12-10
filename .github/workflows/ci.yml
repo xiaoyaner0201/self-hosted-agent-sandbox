@@ -1,12 +1,18 @@
 name: CI
+# Docker transport gates and the installed-wheel check. Not a required check (needs a Docker daemon and
+# pulls an image); the required gate is check.yml.
 
 on:
   pull_request:
   push:
-    branches: [main, 'release/**']
+    branches: [main, develop, 'release/**']
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   local-gates:
