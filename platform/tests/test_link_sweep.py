@@ -379,11 +379,19 @@ class OwnerHelperFinish(Owners):
                  "base_image": "registry.example/base:1", "reset_wait_s": 0}, b"")))
             t.start()
             self.assertTrue(entered.wait(5))
+            contending = threading.Event()
+            real_flock = agent_reset.fcntl.flock
+            def flock(f, op):  # reset reaches the gate lock prepare holds: signal, then block on it for real
+                if getattr(f, "name", "").endswith("gate.lock"):
+                    contending.set()
+                return real_flock(f, op)
             r = threading.Thread(target=lambda: res.setdefault("reset", agent_reset.reset(
                 "alpha", False, "test", "race", restic_cfg_path="", pods_fn=lambda a: [], settle_secs=0)))
-            r.start()
-            time.sleep(0.5)  # reset is now blocked on the gate lock prepare holds
-            release.set(); t.join(10); r.join(10)
+            with unittest.mock.patch.object(agent_reset, "fcntl", unittest.mock.Mock(flock=flock, LOCK_EX=agent_reset.fcntl.LOCK_EX)):
+                r.start()
+                self.assertTrue(contending.wait(5), "reset never reached the gate lock")
+                self.assertFalse((self.a / "env-state" / "resetting").exists(), "marker published past the gate")
+                release.set(); t.join(10); r.join(10)
         prep_ok = res["prep"].get("ok") is not False and (self.a / "cards" / "c7" / "env-gate-passed").exists()
         rc, rec = res["reset"]
         self.assertTrue(prep_ok, res["prep"])
@@ -398,25 +406,47 @@ class OwnerHelperFinish(Owners):
 
 
 class AgentEnvVenvLease(unittest.TestCase):
-    def test_venv_repair_reuses_a_held_python_lease(self):
+    def _mod(self):
         import types
         src = (PLAT / "owners" / "agent_env_tool" / "agent-env").read_text().split("\nif __name__")[0]
         mod = types.ModuleType("agent_env_entry")
         exec(compile(src, "agent-env", "exec"), mod.__dict__)
-        state, taken = {"ok": False}, []
-        mod._venv_ok = lambda: state["ok"]
+        mod.LOCKS = tempfile.mkdtemp()
+        self.state = {"ok": False}
+        mod._venv_ok = lambda: self.state["ok"]
         mod.find_real = lambda t: "/bin/true"
-        mod.Lease = type("L", (), {"__init__": lambda s, n: taken.append(n),
-                                   "__enter__": lambda s: s, "__exit__": lambda s, *a: False})
-        mod.subprocess = types.SimpleNamespace(run=lambda *a, **k: state.update(ok=True))
+        mod.subprocess = types.SimpleNamespace(run=lambda *a, **k: self.state.update(ok=True))
         mod._log = lambda *a, **k: None
-        with unittest.mock.patch.dict(os.environ, {"AGENT_ENV_HELD": "python"}):
-            mod.ensure_venv()
-        self.assertEqual(taken, [], "an install already holding the python lease must not wait for it again")
-        state["ok"] = False
-        with unittest.mock.patch.dict(os.environ, {"AGENT_ENV_HELD": ""}):
-            mod.ensure_venv()
-        self.assertEqual(taken, ["python"])
+        return mod
+
+    def _repair(self, mod, env):
+        """ensure_venv in a thread; True when it finished within 2 s (did not wait for the lease)."""
+        self.state["ok"] = False
+        with unittest.mock.patch.dict(os.environ, env):
+            t = threading.Thread(target=mod.ensure_venv, daemon=True)
+            t.start()
+            t.join(2)
+        return not t.is_alive()
+
+    def test_venv_repair_reuses_a_live_held_lease(self):
+        mod = self._mod()
+        parent = mod.Lease("python")
+        parent.acquire()
+        env = {"AGENT_ENV_HELD": "python", "AGENT_ENV_LEASE_PYTHON": parent.me}
+        self.assertTrue(self._repair(mod, env), "an install holding the python lease must not wait for it again")
+        parent.release()
+
+    def test_outlived_lease_is_not_reused(self):
+        # A child that outlived its locked parent keeps the variables; another sandbox now holds the lease.
+        mod = self._mod()
+        gone = mod.Lease("python")
+        gone.acquire()
+        gone.release()
+        other = mod.Lease("python")
+        other.acquire()
+        env = {"AGENT_ENV_HELD": "python", "AGENT_ENV_LEASE_PYTHON": gone.me}
+        self.assertFalse(self._repair(mod, env), "stale variables must not bypass another holder's lease")
+        other.release()
 
 
 if __name__ == "__main__":
