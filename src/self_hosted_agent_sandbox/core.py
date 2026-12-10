@@ -1341,6 +1341,14 @@ class Sandbox:
                     raise PullBackError(f"manifest exceeds AGENT_SANDBOX_PULL_MAX_MANIFEST_BYTES={max_manifest}")
                 # Phase A: no target is replaced until every member has been read.
                 if inner_m.size:
+                    # An archive with no members is only end-of-archive blocks. Python 3.10's stream mode
+                    # raises StreamError("seeking backwards") on it (fixed in 3.11), and a pull-back with
+                    # deletions but no changed files sends exactly that.
+                    with outer.extractfile(inner_m) as raw:
+                        has_members = bool(raw.read(tarfile.BLOCKSIZE).strip(b"\0"))
+                else:
+                    has_members = False
+                if has_members:
                     with outer.extractfile(inner_m) as raw, tarfile.open(fileobj=raw, mode="r|") as tar:
                         while (m := tar.next()) is not None:
                             tar.members.clear()  # stream mode otherwise retains every TarInfo

@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # Trusted runner for the manual live-cluster canary (k3s-canary.yml).
+  labels:
+    - k3s-canary

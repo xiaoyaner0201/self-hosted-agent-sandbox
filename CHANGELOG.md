@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (SDK)
+
+- Fix (Python 3.10): a pull-back with deletions but no changed files failed with
+  `StreamError('seeking backwards is not allowed')`. The changed-files archive is then only end-of-archive
+  blocks, which 3.10's tarfile stream mode cannot open (fixed upstream in 3.11). It is now detected and
+  skipped, so the deletions apply. Regression check in `tests/core_unit.py`. Found once CI ran the
+  GNU-only sync suites on Python 3.10.
+- CI: required check `check` on every PR and on `develop` (Python 3.10 and 3.12, no skipped gates),
+  CodeRabbit settings, actions pinned by SHA, release assets include the pinned tarballs.
+
 ## platform 0.2.3 — GitLab: project paths without `.git`
 
 GitLab answers a smart-HTTP request for `<project>/info/refs` (no `.git`) with a 301 to the absolute

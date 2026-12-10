@@ -243,3 +243,27 @@ os.environ["MY_BUILD_FLAG"] = "on"; s10._env_forward = frozenset()
 assert "unset MY_BUILD_FLAG" in s10._env_payload()
 del os.environ["MY_BUILD_FLAG"]
 print("env unset ok")
+
+# 11. a pull-back with deletions but no changed files: changed.tar holds only end-of-archive blocks.
+#     Python 3.10's tarfile stream mode raised StreamError("seeking backwards is not allowed") on it.
+import tarfile
+root11 = tempfile.mkdtemp()
+open(os.path.join(root11, "gone.txt"), "w").write("x")
+open(os.path.join(root11, "kept.txt"), "w").write("y")
+empty = io.BytesIO()
+tarfile.open(fileobj=empty, mode="w").close()
+manifest = (os.path.join(root11, "kept.txt") + "\0").encode()  # absolute paths, as find -print0 writes them
+spool = tempfile.TemporaryFile()
+with tarfile.open(fileobj=spool, mode="w") as t:
+    for name, data in (("all", manifest), ("changed.tar", empty.getvalue())):
+        ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+spool.seek(0)
+s11 = m.Sandbox.__new__(m.Sandbox)
+s11._code_dirs, s11._config = [root11], {}
+s11._file_sync = type("FS", (), {})()  # both files were pushed earlier, so both are deletion candidates
+s11._file_sync.synced = {os.path.join(root11, n): m._mtime_key(os.path.join(root11, n)) for n in ("gone.txt", "kept.txt")}
+s11._code_files = lambda: [(os.path.join(root11, n), n) for n in ("gone.txt", "kept.txt")]
+written, deleted, entries = s11._apply_pulled(spool)
+assert (written, deleted, entries) == (0, 1, (0, 0)), (written, deleted, entries)
+assert not os.path.exists(os.path.join(root11, "gone.txt")) and os.path.exists(os.path.join(root11, "kept.txt"))
+print("empty changed.tar ok")
