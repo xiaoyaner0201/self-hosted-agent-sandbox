@@ -469,9 +469,10 @@ class AgentEnvVenvLease(unittest.TestCase):
         mod = self._mod()
         parent = mod.Lease("python")
         parent.acquire()
+        self.addCleanup(parent.release)
+        self.addCleanup(pathlib.Path(mod._borrow_path(parent.me)).unlink, missing_ok=True)
         env = {"AGENT_ENV_HELD": "python", mod._lease_var("python"): parent.me}
         self.assertTrue(self._repair(mod, env), "an install holding the python lease must not wait for it again")
-        parent.release()
 
     def test_lease_env_keys_are_distinct_and_valid(self):
         mod = self._mod()
@@ -492,33 +493,74 @@ class AgentEnvVenvLease(unittest.TestCase):
     def test_parent_waits_for_a_borrower_before_releasing(self):
         """A background repair that borrowed the parent's lease keeps it until it is done."""
         mod = self._mod()
-        mod.LOCKS = tempfile.mkdtemp()
         tmp = tempfile.mkdtemp()
+        child_tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, child_tmp)
         in_repair, finish, order = threading.Event(), threading.Event(), []
-        real_sub = mod.subprocess
         def child_run(*a, **k):  # the borrower's `uv venv`: slow
             in_repair.set(); finish.wait(5); order.append("repair done"); self.state["ok"] = True
         parent_cmd_ran = threading.Event()
         def parent_call(cmd):
-            # the locked parent starts a background ensure-venv that inherits its environment, then exits
-            env = dict(os.environ)
-            def bg():
-                with unittest.mock.patch.dict(os.environ, env, clear=True):
-                    mod.subprocess = types_ns(run=child_run)
-                    mod.ensure_venv()
-            threading.Thread(target=bg, daemon=True).start()
-            in_repair.wait(5); parent_cmd_ran.set()
+            # Model a child overriding TMPDIR before it enters the lease.
+            os.environ["TMPDIR"] = child_tmp
+            threading.Thread(target=mod.ensure_venv, daemon=True).start()
+            in_repair.wait(5)
+            os.environ["TMPDIR"] = tmp
+            shutil.rmtree(tmp)  # the locked command may remove its temporary directory
+            parent_cmd_ran.set()
             return 0
         with unittest.mock.patch.dict(os.environ, {"TMPDIR": tmp, "AGENT_ENV_HELD": ""}):
             mod.subprocess = types_ns(call=parent_call, run=child_run)
             done = threading.Event()
-            t = threading.Thread(target=lambda: (mod.run_locked("python", ["x"]), order.append("released"), done.set()))
+            t = threading.Thread(target=lambda: (mod.run_locked("python", ["x"]), order.append("released"), done.set()),
+                                 daemon=True)
             t.start()
-            self.assertTrue(parent_cmd_ran.wait(5))
-            time.sleep(0.3)
-            self.assertFalse(done.is_set(), "parent released the lease while the borrower was still repairing")
-            finish.set(); t.join(5)
+            try:
+                self.assertTrue(parent_cmd_ran.wait(5))
+                self.assertTrue(in_repair.is_set())
+                self.assertFalse(done.wait(0.3), "parent released the lease while the borrower was still repairing")
+            finally:
+                finish.set(); t.join(5)
         self.assertEqual(order, ["repair done", "released"])
+        self.assertEqual(os.listdir(mod.LOCKS), [])
+
+    def test_lost_ancestor_lease_is_replaced_and_exported(self):
+        import fcntl
+
+        mod = self._mod()
+        parent = mod.Lease("python")
+        parent.acquire()
+        self.addCleanup(parent.release)
+        path = mod._borrow_path(parent.me)
+        self.addCleanup(pathlib.Path(path).unlink, missing_ok=True)
+        key = mod._lease_var("python")
+        flock = fcntl.flock
+
+        def release_before_shared_lock(file, operation):
+            if operation == fcntl.LOCK_SH and file.name == path:
+                parent.release()
+            flock(file, operation)
+
+        with unittest.mock.patch.dict(os.environ, {"AGENT_ENV_HELD": "python,go", key: parent.me}):
+            with unittest.mock.patch.object(fcntl, "flock", side_effect=release_before_shared_lock):
+                with mod.held_or_acquired("python"):
+                    self.assertTrue(mod.lease_held("python"))
+                    self.assertNotEqual(os.environ[key], parent.me)
+                    self.assertEqual(set(os.environ["AGENT_ENV_HELD"].split(",")), {"python", "go"})
+                    with mod.held_or_acquired("python") as waited:
+                        self.assertIsNone(waited)
+            self.assertEqual(os.environ[key], parent.me)
+            self.assertEqual(os.environ["AGENT_ENV_HELD"], "python,go")
+        self.assertEqual(os.listdir(mod.LOCKS), [])
+
+    def test_coordination_open_failure_releases_lease_before_running_command(self):
+        mod = self._mod()
+        mod._borrow_path = lambda owner: os.path.join(mod.LOCKS, "missing", owner)
+        mod.subprocess.call = unittest.mock.Mock()
+        with self.assertRaises(FileNotFoundError):
+            mod.run_locked("python", ["unused"])
+        mod.subprocess.call.assert_not_called()
         self.assertEqual(os.listdir(mod.LOCKS), [])
 
     def test_outlived_lease_is_not_reused(self):
