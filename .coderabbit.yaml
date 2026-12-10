@@ -12,8 +12,7 @@ tone_instructions: >-
 reviews:
   profile: chill
   high_level_summary: true
-  # As in OmniRoute: the summary stays in CodeRabbit's own comment. Writing it into the PR description
-  # edits the PR, which restarts the PR's CI runs.
+  # The summary stays in CodeRabbit's own comment and the PR description stays as the author wrote it.
   high_level_summary_in_walkthrough: true
   suggested_reviewers: false
   poem: false
