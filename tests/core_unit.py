@@ -183,6 +183,21 @@ def fake_run(argv, input=None, **k):
 s9 = m.Sandbox.__new__(m.Sandbox); s9._exec_argv = lambda *a, **k: ["true"]
 real_run = m.subprocess.run
 m.subprocess.run = lambda argv, *a, **k: fake_run(argv, **k) if argv == ["true"] else real_run(argv, *a, **k)
+# The push streams the tar into the exec's stdin (never builds it in memory): capture that stream too.
+class _StreamCapture:
+    def __init__(self, argv, **k):
+        self.buf = io.BytesIO(); self.stdin = self; self.returncode = 0; self._argv = argv
+    def write(self, b):
+        return self.buf.write(b)
+    def flush(self):
+        pass
+    def close(self):
+        if self.buf is not None:
+            fake_run(self._argv, input=self.buf.getvalue()); self.buf = None
+    def wait(self, timeout=None):
+        return 0
+real_popen = m.subprocess.Popen
+m.subprocess.Popen = lambda argv, *a, **k: _StreamCapture(argv, **k) if argv == ["true"] else real_popen(argv, *a, **k)
 try:
     gcfg, app = os.path.join(repo, ".git", "config"), os.path.join(repo, "app.cfg")
     wt = os.path.join(repo, ".git", "config.worktree")
@@ -202,6 +217,7 @@ try:
     s9._tar_push([(broken, broken)])
 finally:
     m.subprocess.run = real_run
+    m.subprocess.Popen = real_popen
 assert pushed[bad] == "", pushed[bad]
 assert pushed[broken] == "", pushed[broken]
 wcfg = pushed[wt]
@@ -227,3 +243,48 @@ os.environ["MY_BUILD_FLAG"] = "on"; s10._env_forward = frozenset()
 assert "unset MY_BUILD_FLAG" in s10._env_payload()
 del os.environ["MY_BUILD_FLAG"]
 print("env unset ok")
+
+# 11. a pull-back with deletions but no changed files: changed.tar holds only end-of-archive blocks.
+#     Python 3.10's tarfile stream mode raised StreamError("seeking backwards is not allowed") on it.
+import tarfile
+root11 = tempfile.mkdtemp()
+open(os.path.join(root11, "gone.txt"), "w").write("x")
+open(os.path.join(root11, "kept.txt"), "w").write("y")
+empty = io.BytesIO()
+tarfile.open(fileobj=empty, mode="w").close()
+manifest = (os.path.join(root11, "kept.txt") + "\0").encode()  # absolute paths, as find -print0 writes them
+spool = tempfile.TemporaryFile()
+with tarfile.open(fileobj=spool, mode="w") as t:
+    for name, data in (("all", manifest), ("changed.tar", empty.getvalue())):
+        ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+spool.seek(0)
+s11 = m.Sandbox.__new__(m.Sandbox)
+s11._code_dirs, s11._config = [root11], {}
+s11._file_sync = type("FS", (), {})()  # both files were pushed earlier, so both are deletion candidates
+s11._file_sync.synced = {os.path.join(root11, n): m._mtime_key(os.path.join(root11, n)) for n in ("gone.txt", "kept.txt")}
+s11._code_files = lambda: [(os.path.join(root11, n), n) for n in ("gone.txt", "kept.txt")]
+written, deleted, entries = s11._apply_pulled(spool)
+assert (written, deleted, entries) == (0, 1, (0, 0)), (written, deleted, entries)
+assert not os.path.exists(os.path.join(root11, "gone.txt")) and os.path.exists(os.path.join(root11, "kept.txt"))
+print("empty changed.tar ok")
+
+# 12. KubectlExec.communicate(timeout=...) bounds draining too (Popen-like contract)
+import subprocess as _sp, time as _time
+spec_eo = importlib.util.spec_from_file_location("exec_output", os.path.join(here, "..", "src", "self_hosted_agent_sandbox", "exec_output.py"))
+eo = importlib.util.module_from_spec(spec_eo); spec_eo.loader.exec_module(eo)
+_t = _time.monotonic()
+try:
+    eo.spawn(["sleep", "3"]).communicate(timeout=0.2)
+    raise SystemExit("expected TimeoutExpired")
+except _sp.TimeoutExpired:
+    assert _time.monotonic() - _t < 2, _time.monotonic() - _t
+assert eo.spawn(["sh", "-c", "echo hi"]).communicate(timeout=10) == ("hi\n", None)
+# Popen's cleanup idiom: timeout -> kill -> communicate() again returns what was printed before
+_p = eo.spawn(["sh", "-c", "echo important output; sleep 30"])
+try:
+    _p.communicate(timeout=0.5)
+    raise SystemExit("expected TimeoutExpired")
+except _sp.TimeoutExpired:
+    _p.kill()
+assert _p.communicate(timeout=10)[0] == "important output\n", _p.communicate(timeout=10)
+print("communicate timeout ok")

@@ -1,0 +1,3 @@
+#!/bin/sh
+# agent-env shim: writes to the shared Agent env take a cross-sandbox lease; reads run unlocked.
+exec /usr/bin/python3 /opt/agent-env/bin/agent-env wrap pnpm -- "$@"

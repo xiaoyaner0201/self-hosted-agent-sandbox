@@ -1,17 +1,23 @@
 name: CI
+# Docker transport gates and the installed-wheel check. Not a required check (needs a Docker daemon and
+# pulls an image); the required gate is check.yml.
 
 on:
   pull_request:
   push:
-    branches: [main, 'release/**']
+    branches: [main, develop, 'release/**']
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   local-gates:
     name: source-and-wheel
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # GNU coreutils; see check.yml
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,12 +34,7 @@ jobs:
           KUBECONFIG: /dev/null
           SHAS_TEST_IMAGE: node:22-bookworm
         run: |
-          python tests/route_table.py
-          python tests/route_fuzz.py
-          python tests/core_unit.py
-          python tests/lifecycle_unit.py
-          python tests/checkpoint_unit.py
-          python tests/docker_unit.py
+          python .github/ci/run_gates.py
           python tests/artifact_pull.py
           python tests/artifact_integrity.py
           python tests/integration_cross.py

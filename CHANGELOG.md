@@ -1,6 +1,149 @@
 # Changelog
 
-## Unreleased
+## Unreleased (SDK)
+
+- Fix (Python 3.10): a pull-back with deletions but no changed files failed with
+  `StreamError('seeking backwards is not allowed')`. The changed-files archive is then only end-of-archive
+  blocks, which 3.10's tarfile stream mode cannot open (fixed upstream in 3.11). It is now detected and
+  skipped, so the deletions apply. Regression check in `tests/core_unit.py`. Found once CI ran the
+  GNU-only sync suites on Python 3.10.
+- CI: required check `check` on every PR and on `develop` (Python 3.10 and 3.12, no skipped gates),
+  CodeRabbit settings, actions pinned by SHA, release assets include the pinned tarballs.
+
+## platform 0.2.3 — GitLab: project paths without `.git`
+
+GitLab answers a smart-HTTP request for `<project>/info/refs` (no `.git`) with a 301 to the absolute
+`https://<host>/<project>.git/info/refs`. A sandbox that can reach only the gateway cannot follow it, so
+`git clone https://<forge>/<group>/<project>` failed while the `.git` form worked. In the gitlab dialect the gateway now
+sends `<project>.git/...` upstream itself (`git_policy.upstream_path`, applied in `relay` for the `git` route): clone,
+fetch and push work with both forms. Policy checks still run on the path the sandbox sent; REST paths, paths with
+escapes or traversal, and the default (v1) dialect are forwarded unchanged.
+
+## platform 0.2.2 — GitLab dialect for the Git boundary
+
+`SANDBOX_GIT_FORGE=gitlab` switches `git_policy` to a GitLab forge: smart-HTTP paths with nested groups
+(`/<group>/<subgroup>/.../<project>[.git]/…`, 2–8 segments), REST under `/api/v4` with the project as a numeric id or the
+URL-encoded full path (`%2F`, the only escape accepted). Allowed writes: open a merge request (fixed key set, no
+`merge_when_pipeline_succeeds`), edit its title/description, add a note to a merge request or an issue. Merge, approve,
+rebase, tags, releases, file writes, branch API, project settings, admin and user writes are refused. Push rules
+(feature branches only, no tags/deletes/protected branches) are shared with the default dialect, which is unchanged.
+New gate `platform/tests/test_git_policy.py`.
+
+## platform 0.2.1 — host-side walkers never follow a sandbox-planted symlink; after-run link sweep
+
+A sandbox can create any symlink in the owner directories it mounts read-write. Inside the sandbox a link to another
+owner's host path leads nowhere, but it stays on the host after the run, where host-side (root or owner-uid) processes
+walk those directories. Audited every one of them and changed the ones that could be led out of the owner:
+
+- `sys_image.merge_gradle`: the metadata store was copied with `copytree(symlinks=False)`, i.e. a planted link was
+  copied as its target's content into the owner's read-only Gradle tail; now links are left out. `merge_m2` refuses a
+  per-run cache whose path has a linked component (`cc/m2`, `cc/gradle/caches/modules-2`).
+- `sys_helper.op_fixown` and `agent_env.make_dirs_writable`: walk by directory file descriptors (`os.fwalk`) and change
+  entries relative to them, so a directory swapped for a link during the walk is never followed.
+- `owner_git.validate_unit_dir`: the index file is read with `O_NOFOLLOW`; sizes with `lstat`.
+- New `owners/link_sweep.py`: after each run, remove the links in the owner directory that lead out of it (relative
+  `..` escapes; absolute targets outside the owner and the caller's keep prefixes; `..` through a link), re-checked
+  right before unlink so a concurrent run's own links are never removed; one audit line per sweep. Deny mode for
+  directories that also hold user files.
+- `owner_helper.finish` takes `link_sweep` / `link_keep` (caller's absolute prefixes) and sweeps before the env
+  snapshot and the cold store; `cold_store.restore_snapshot(link_root=...)` sweeps a restored copy (restic restores a
+  link as the same link text).
+- Gate: `platform/tests/test_link_sweep.py` (every link shape toward a second owner; the other owner's fingerprint is
+  unchanged after each walker; concurrent run of the same owner keeps its links).
+
+## platform 0.2.0 — per-owner concurrency slots; git store preparation under the owner lock
+
+- New `owners/owner_slots.py`: at most N runs of one owner hold a sandbox at the same time. A run takes a slot before
+  it creates its sandbox and waits (it is not failed) while all N are taken; `SlotTimeout` after the caller's timeout.
+  Slots are flock()ed files `<owner dir>/slots/slot-<i>.lock`: no service, freed by the kernel when the holder dies,
+  never follow a symlink. `limit_for(id, spec)` reads an int or `{"<id>": n, "*": n}`; 0 = no limit.
+- `owner_git.prepare` now holds the per-owner flock for the whole preparation. Before, two first runs of one owner
+  started together both saw no `.git` and raced `git init` / the first commit; the loser exited 128 (8 parallel
+  prepares on a fresh owner: 70 of 80 failed before, 0 after). New `ensure_repo_locked` for an operator that creates
+  an owner's store before its first run.
+
+## platform 0.1.1 — public MCP: keep-alive upstream connections
+
+- `/pmcp/` reuses idle keep-alive connections to the upstream (`UpstreamPool`, per scheme/host/port, at most 8 idle
+  per upstream, dropped after 20 s idle). Before, every request opened a new TCP + TLS connection; an MCP client's
+  startup (initialize, notifications/initialized, GET, tools/list) paid four handshakes to a distant upstream in a
+  row. Measured from a home gateway to a public documentation MCP: startup p50 3.7 s → 1.9–2.3 s.
+- A connection is pooled only after its response was read to the end and the upstream did not ask to close it. A
+  pooled connection the upstream already dropped is retried once on a fresh connection (the request never reached the
+  upstream). `proxy_req` for `/pmcp/` gains `reused`.
+
+## platform 0.1.0 — sandbox platform services (new package, own version)
+
+`platform/` joins the repository: the host-side services and in-sandbox tools a self-hosted fleet of agent
+sandboxes needs around the SDK, for any caller (agent run, CI job, Temporal activity). Egress gateway core (run
+keys, credential stripping, audit, Git boundary, public MCP, read-only private registries, pacing), admission client,
+holder lease, host root helper, owner data helper, and per-owner persistence (environment volume, system packages and
+per-owner images, restic cold store, a generic per-owner git store whose layout the caller defines, operator reset
+CLI). Deployment values come from `SANDBOX_*` / `SYS_*` / `OWNER_*`; see `platform/README.md`.
+
+- Imported as one commit from the private repository where these modules grew (no history).
+- `tools/pack.py` builds `shas-sdk-<version>.tar.gz` and `shas-platform-<version>.tar.gz` from one commit,
+  byte-identical on a rebuild, for consumers that pin by sha256.
+- Offline gates: `platform/tests/test_gateway.py`, `test_owner_git.py`, `test_layering.py` (no caller-specific
+  names in code, no private addresses or personal domains anywhere in `platform/`), `tools/test_pack.py`.
+
+## 0.5.0rc4 — prerelease (home use; not published)
+
+Additive; existing Pod JSON (and the golden samples) render unchanged.
+
+- `Mount(path, image=<ref>, sub_path=..., image_pull_policy=...)`: a Kubernetes image volume (`ImageVolume`,
+  Kubernetes >= 1.33): mount an OCI image's files read-only into the sandbox without rebuilding the sandbox
+  image. Always read-only; `sub_path` picks one directory of the image (relative, no `..`). Pin `image` by
+  digest if every run must see exactly the same files. Checked on k3s 1.37 + containerd 2.3 with gVisor (runsc).
+
+## 0.5.0rc3 — prerelease (home use; not published)
+
+- Fix: the detached watchdog double-forks, so it is no longer a descendant of the owner. A supervisor
+  that cancels by walking the owner's process tree and SIGKILLing every descendant (agent daemons do)
+  used to kill the watchdog in the same sweep and leave the Pod behind. Its pid is reported through the
+  launcher; `Sandbox._watchdog_proc` is now a small handle (`pid`, `poll()`, `wait()`). Pipe protocol
+  unchanged (`done` disarms, EOF without it deletes).
+
+## 0.5.0rc2 — prerelease (home use; not published)
+
+Additive; every new field is off by default, so 0.5.0rc1 Pod JSON (and the golden samples) render unchanged.
+
+- `SandboxSpec`: `allow_privilege_escalation`, `add_caps` (added back after drop ALL), `seccomp` / `apparmor`
+  (profile types), `omit_fs_group`, `readiness_probe` (verbatim); `Mount(config_map=...)`. Enough to run a
+  rootless BuildKit (setuid newuidmap) as a pod-driver sandbox.
+- `agent_sandbox_shell` (`AGENT_SANDBOX_SHELL`): `bash` (default) or `sh` for the SDK's own sandbox scripts,
+  for images without bash. Push-pull sync still needs the GNU tools listed in docs/artifact-pull.md.
+
+## 0.5.0rc1 — prerelease (home use; not published)
+
+New API only; `Sandbox(...)` and `{output, returncode}` are unchanged. See [docs/pod-driver.md](docs/pod-driver.md).
+
+- `pod` driver (`driver="pod"` + `SandboxSpec`/`Mount`): one Pod per Sandbox, rendered per call (image,
+  runtimeClass, run-as, read-only root, resources, hostPath/emptyDir mounts, env allowlist with
+  secret-looking names refused unless listed, standard owner/run/app/elastic labels, activeDeadline).
+  No warm pool. Golden gate: Pod JSON field-equal to an existing scheduler's manifests except labels.
+  RBAC example `cluster/rbac-pod-driver.yaml` (with `pods/resize`); `cluster/rbac.yaml` is unchanged.
+- `before_acquire(spec)` admission hook (raise `AdmissionTimeout` to refuse); `popen()` streaming,
+  `signal()` (by pattern via a /proc scan, works without procps), `resize()` (in-place memory,
+  `pods/resize`), `watchdog=True`: a detached process deletes the Pod when its owner dies (also SIGKILL
+  of the owner's process group; measured 1.2 s on k3s).
+- `lazy=True`: claim on the first command that needs the sandbox; confined host commands and
+  `close()` never claim. `suspend()` / `resume()` hibernation for the kubernetes driver (`Queued` when
+  not admitted within the budget; lock waits count against it).
+- Sync fixes from downstream adapters, now in core: bounded pull-back (disk spool, byte/member/manifest
+  budgets, deadline; heap stays ~4.5 MiB for 8–128 MiB transfers, the 0.4.x path held 10×), verified
+  envelope kept, staged publish before any deletion, host type conflicts fail closed without ACK;
+  ctime selection (`cp -a`/`tar xp`/`rsync -a` edits come back); change-only streaming push with
+  repo-gitconfig fail-closed; kubectl's `command terminated with exit code N` trailer stripped;
+  a task root `/workspaces/<ws>/<task>` stands for its `workdir`. Opt-in: output note on a failed
+  pull-back (`agent_sandbox_pull_note`), keep a sandbox whose final pull-back failed
+  (`agent_sandbox_pull_retain_ttl`). Suites ported verbatim in `tests/ported/` (123 checks).
+- Fix: checkpoint index copy keeps its mtime (racy-git made `checkpoint_unit` flaky, 1/8 → 0/20).
+- CI: `check.yml` (offline gates, every PR; act-compatible), `ci.yml` adds them, `k3s-canary.yml`
+  (manual, trusted runner): first live-cluster canary, 7/7 on k3s v1.37 + agent-sandbox v1.0.9.
+- Remote requirements: GNU findutils/tar/coreutils/sed (see docs/artifact-pull.md).
+
+## Unreleased (0.4.x line, included above)
 
 - Add opt-in git checkpoints (`agent_sandbox_checkpoint` / `AGENT_SANDBOX_CHECKPOINT`):
   after each command whose edits were received, the host work tree is recorded on

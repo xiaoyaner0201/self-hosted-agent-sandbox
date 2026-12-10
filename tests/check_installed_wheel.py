@@ -16,17 +16,21 @@ import tempfile
 def main():
     python = str(Path(sys.argv[1]).absolute())
     probe = """import json, inspect
-from self_hosted_agent_sandbox import Sandbox, Allocation, ReleaseError, __version__, core
-assert __version__ == '0.4.0'
-assert 'on_allocation' in inspect.signature(Sandbox).parameters
+from self_hosted_agent_sandbox import Sandbox, SandboxSpec, Mount, Allocation, ReleaseError, __version__, core
+assert __version__ == EXPECTED, (__version__, EXPECTED)
+params = inspect.signature(Sandbox).parameters
+assert all(p in params for p in ('on_allocation', 'driver', 'spec', 'sync', 'before_acquire', 'watchdog'))
 assert all(hasattr(Sandbox, n) for n in ('pull', 'release_verified', 'release_allocation',
-                                         'fork', 'checkpoints'))
-from self_hosted_agent_sandbox import checkpoint
+                                         'fork', 'checkpoints', 'popen', 'signal', 'resize', 'suspend', 'resume'))
+from self_hosted_agent_sandbox import checkpoint, pod_driver, spec, watchdog, exec_output
 a = Allocation('namespace', 'claim')
 assert Allocation(**json.loads(json.dumps(a._asdict()))) == a
 assert ReleaseError('unverified', a).allocation == a
 print(json.dumps({'core': core.__file__, 'version': __version__}))
 """
+    import tomllib
+    expected = tomllib.loads((Path(__file__).parents[1] / 'pyproject.toml').read_text())['project']['version']
+    probe = probe.replace('EXPECTED', repr(expected))
     env = {k: v for k, v in os.environ.items()
            if k != 'PYTHONPATH' and not k.startswith('AGENT_SANDBOX_')}
     env['KUBECONFIG'] = '/dev/null'
@@ -43,7 +47,8 @@ print(json.dumps({'core': core.__file__, 'version': __version__}))
         for script in ('route_table.py', 'route_fuzz.py', 'core_unit.py',
                        'lifecycle_unit.py', 'artifact_pull.py',
                        'artifact_integrity.py', 'integration_cross.py',
-                       'checkpoint_unit.py', 'checkpoint_docker.py', 'docker_unit.py'):
+                       'checkpoint_unit.py', 'checkpoint_docker.py', 'docker_unit.py',
+                       'golden_manifest.py', 'pod_unit.py', 'hibernate_unit.py'):
             print(f'installed-wheel gate: {script}', flush=True)
             subprocess.run([python, str(root / 'tests' / script)], cwd=root,
                            env=env, check=True, timeout=600)

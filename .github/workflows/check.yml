@@ -1,0 +1,44 @@
+name: check
+# The required check for every pull request: branch rules on main and develop require the `check` job.
+# Offline gates only (no Docker daemon, no cluster), so it also runs in self-hosted act runners. The gate
+# list is in .github/ci/run_gates.py; Docker transport gates are in ci.yml, the live-cluster canary in
+# k3s-canary.yml.
+on:
+  pull_request:
+  push:
+    branches: [develop]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    name: check
+    # ubuntu-24.04, not ubuntu-latest: from 26.04 the image ships uutils coreutils, and the ported sync
+    # suites need GNU tar/find/touch/xargs; run_gates.py would skip them. The step below fails if they skip.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # Lowest supported version (pyproject requires-python) first, the default python last.
+          python-version: |
+            3.10
+            3.12
+      - name: Offline gates on Python 3.12 (SDK core, golden Pod manifests, lifecycle, drivers, ported sync, platform)
+        shell: bash  # bash -eo pipefail: a failing gate must fail the step through the tee
+        run: python .github/ci/run_gates.py | tee "$RUNNER_TEMP/gates.txt"
+      - name: No gate may be skipped on the CI runner
+        run: "! grep '^SKIP' \"$RUNNER_TEMP/gates.txt\""
+      - name: Offline gates on Python 3.10
+        run: python3.10 .github/ci/run_gates.py
+      - name: SDK and platform tarballs are reproducible
+        run: |
+          python tools/pack.py --out "$RUNNER_TEMP/pack-a"
+          python tools/pack.py --out "$RUNNER_TEMP/pack-b"
+          diff "$RUNNER_TEMP/pack-a/SHA256SUMS" "$RUNNER_TEMP/pack-b/SHA256SUMS"
+          cat "$RUNNER_TEMP/pack-a/SHA256SUMS"
