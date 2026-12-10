@@ -32,6 +32,7 @@ Usage:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -237,7 +238,8 @@ def ensure_venv() -> None:
     """pip lives in the Agent's persistent venv (the image ships no pip). Create it once, under the python lease."""
     if _venv_ok():
         return
-    with Lease("python"):
+    held = "python" in os.environ.get("AGENT_ENV_HELD", "").split(",")
+    with (contextlib.nullcontext() if held else Lease("python")):  # re-entrant, like run_locked
         if _venv_ok():
             return
         uv = find_real("uv") or "/opt/agent-env/bin/uv"

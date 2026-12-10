@@ -209,7 +209,11 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
 
     state.mkdir(parents=True, exist_ok=True)
     marker = state / RESET_MARKER
-    marker.write_text(json.dumps({"t": _now(), "by": by, "pid": os.getpid()}))
+    # Publish the marker under the gate lock owner_helper.prepare takes for its check + card registration:
+    # after this, a prepare either registered its card before (seen below as in flight) or sees the marker.
+    with open(state / "gate.lock", "a") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        marker.write_text(json.dumps({"t": _now(), "by": by, "pid": os.getpid()}))
     try:
         time.sleep(settle_secs)  # a launcher that read the marker just before it appeared has created its Pod by now
         pods = pods_fn(agent)

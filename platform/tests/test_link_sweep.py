@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 PLAT = pathlib.Path(__file__).resolve().parent.parent
 for _p in (PLAT / "owners", PLAT):
@@ -356,11 +357,66 @@ class OwnerHelperFinish(Owners):
         self.assertEqual(res.get("status"), "resetting")
         self.assertFalse((self.a / "cards" / "c9" / "env-gate-passed").exists())
 
+    def test_reset_and_prepare_never_both_win(self):
+        """prepare stalls between its marker check and card registration while reset publishes its marker:
+        reset must see the card in flight (refuse), or prepare must see the marker (refuse). Never both pass."""
+        import threading, importlib
+        oh = self._helper()
+        os.environ["SCHEDULER_AGENT_DATA_ROOT"] = str(self.data)
+        sys.path.insert(0, str(PLAT / "owners"))
+        import agent_reset
+        importlib.reload(agent_reset)
+        entered, release = threading.Event(), threading.Event()
+        real_mkdir = pathlib.Path.mkdir
+        def slow_mkdir(p, *a, **k):  # stall prepare right before it registers its card
+            if p.name == "c7" and p.parent.name == "cards":
+                entered.set(); release.wait(5)
+            return real_mkdir(p, *a, **k)
+        res = {}
+        with unittest.mock.patch.object(pathlib.Path, "mkdir", slow_mkdir):
+            t = threading.Thread(target=lambda: res.setdefault("prep", oh.op_prepare(
+                {"owner": "agent:alpha", "card": "c7", "card_ref": "CARD-7", "task": "t7",
+                 "base_image": "registry.example/base:1", "reset_wait_s": 0}, b"")))
+            t.start()
+            self.assertTrue(entered.wait(5))
+            r = threading.Thread(target=lambda: res.setdefault("reset", agent_reset.reset(
+                "alpha", False, "test", "race", restic_cfg_path="", pods_fn=lambda a: [], settle_secs=0)))
+            r.start()
+            time.sleep(0.5)  # reset is now blocked on the gate lock prepare holds
+            release.set(); t.join(10); r.join(10)
+        prep_ok = res["prep"].get("ok") is not False and (self.a / "cards" / "c7" / "env-gate-passed").exists()
+        rc, rec = res["reset"]
+        self.assertTrue(prep_ok, res["prep"])
+        self.assertEqual(rc, 3, rec)  # card in flight: reset refused, env/ untouched
+        self.assertIn("c7", rec.get("cards_in_flight", []))
+
     def test_bad_keep_refused(self):
         oh = self._helper()
         for bad in (["relative"], ["/a/../b"], ["/x"] * 65, "notalist"):
             with self.assertRaises(oh.Bad):
                 oh._paths({"link_keep": bad}, "link_keep")
+
+
+class AgentEnvVenvLease(unittest.TestCase):
+    def test_venv_repair_reuses_a_held_python_lease(self):
+        import types
+        src = (PLAT / "owners" / "agent_env_tool" / "agent-env").read_text().split("\nif __name__")[0]
+        mod = types.ModuleType("agent_env_entry")
+        exec(compile(src, "agent-env", "exec"), mod.__dict__)
+        state, taken = {"ok": False}, []
+        mod._venv_ok = lambda: state["ok"]
+        mod.find_real = lambda t: "/bin/true"
+        mod.Lease = type("L", (), {"__init__": lambda s, n: taken.append(n),
+                                   "__enter__": lambda s: s, "__exit__": lambda s, *a: False})
+        mod.subprocess = types.SimpleNamespace(run=lambda *a, **k: state.update(ok=True))
+        mod._log = lambda *a, **k: None
+        with unittest.mock.patch.dict(os.environ, {"AGENT_ENV_HELD": "python"}):
+            mod.ensure_venv()
+        self.assertEqual(taken, [], "an install already holding the python lease must not wait for it again")
+        state["ok"] = False
+        with unittest.mock.patch.dict(os.environ, {"AGENT_ENV_HELD": ""}):
+            mod.ensure_venv()
+        self.assertEqual(taken, ["python"])
 
 
 if __name__ == "__main__":

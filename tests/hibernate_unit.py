@@ -145,6 +145,23 @@ class HibernateTests(unittest.TestCase):
             self.sb.execute("true")
         self.assertGreaterEqual(len(calls), 3, "one renewal per command, before the keepalive's first tick")
 
+    def test_failed_restore_stays_retryable(self):
+        self.assertTrue(self.sb.suspend())
+        real = self.sb._after_resume
+        calls = []
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("exec failed once")
+            real()
+        self.sb._after_resume = flaky
+        with self.assertRaises(RuntimeError):
+            self.sb.resume(wait=10, poll=0.05)
+        r = self.sb.execute("printf hi")  # still marked suspended: resumes (restores) again first
+        self.assertEqual((r["returncode"], r["output"]), (0, "hi"), r)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue((self.R / "tmp/.agent-sbx/env.sh").exists())
+
     def test_other_drivers_do_not_suspend(self):
         real = self.sb._driver
         self.sb._driver = type("D", (), {"name": "pod"})()
