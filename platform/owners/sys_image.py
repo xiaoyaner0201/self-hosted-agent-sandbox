@@ -65,7 +65,8 @@ def record(agent_root: pathlib.Path, card: str, task: str, pod: str, requested: 
     got = result.get("installed") or {}
     t = round(time.time(), 3)
     lines = [{"t": t, "card": card, "task": task, "pod": pod, "pkg": p, "version": got.get(p, ""),
-              "ok": bool(result.get("ok")) and p in got, "secs": result.get("secs")}
+              # per package: installed (dpkg "ii") counts even when another package of the request failed
+              "ok": p.split("=", 1)[0] in got, "secs": result.get("secs")}
              for p in requested]
     with open(packages_path(agent_root), "a") as f:
         f.write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))

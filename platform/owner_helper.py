@@ -222,6 +222,10 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         waited += 2
     if waited:
         out["reset_wait_s"] = waited
+    if marker.exists():  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
+        log("prepare_refused_resetting", waited=waited)
+        return {"ok": False, "status": "resetting", "error": "owner environment reset in progress; retry later",
+                **out}
     card_dir = odir / "cards" / card
     card_dir.mkdir(parents=True, exist_ok=True)
     (card_dir / "env-gate-passed").write_text(str(time.time()))

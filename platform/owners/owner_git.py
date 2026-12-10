@@ -260,7 +260,9 @@ def validate_unit_dir(layout: Layout, entry: pathlib.Path) -> str | None:
 
 
 def _git_plain(repo: pathlib.Path, *args: str, extra: dict | None = None, check: bool = True, stdin: str | None = None):
-    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
+    # Same explicit trust as _git: after chown_worktree the repo dir belongs to the sandbox uid, and a root
+    # caller would otherwise stop at git's "dubious ownership" check (HEAD, config, next prepare).
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", f"safe.directory={repo}", "-C", str(repo), *args],
                           capture_output=True, text=True, env=_proc_env(extra), check=check, input=stdin)
 
 
@@ -325,7 +327,10 @@ def chown_worktree(repo: pathlib.Path) -> None:
 
 
 def _dirty(repo: pathlib.Path, paths: list[str] | None = None) -> list[str]:
-    out = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all", "--", *(paths or ["."])).stdout
+    """Dirty entries under ``paths``; ``None`` means the whole repo, an empty list means nothing."""
+    if paths is not None and not paths:
+        return []
+    out = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all", "--", *(paths if paths is not None else ["."])).stdout
     names = []
     for rec in out.split("\0"):
         if len(rec) > 3:
@@ -386,7 +391,7 @@ def commit_unit(repo: pathlib.Path, owner_id: str, unit: str, ref: str, task_id:
                 _revert(repo, [unit])
                 chown_worktree(repo)
                 return {"ok": False, "status": "rejected", "message": err}
-        if not _dirty(repo, existing):
+        if not existing or not _dirty(repo, existing):  # no paths: never fall back to the whole repo
             return {"ok": True, "status": "no_changes", "commit": head(repo)}
         _git(repo, "add", "-A", "--", *existing)
         msg = f"{layout.tag}({ref}): update {unit}{f' ({action})' if action else ''}\n\ntask: {task_id}\nactor: {actor}\n"

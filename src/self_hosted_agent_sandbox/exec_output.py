@@ -150,10 +150,20 @@ class KubectlExec:
         return rc
 
     def communicate(self, input=None, timeout: float | None = None) -> tuple[str, None]:
-        """Like Popen.communicate with stderr merged: (all output, None). Input goes through stdin_data."""
-        out = self.stdout.read()
-        self.wait(timeout=timeout)
-        return out, None
+        """Like Popen.communicate with stderr merged: (all output, None). Input goes through stdin_data.
+        ``timeout`` bounds the whole call (draining included) and raises subprocess.TimeoutExpired. As with
+        Popen, the usual retry (kill, then communicate() again) returns the complete output: one reader per
+        handle keeps draining into the handle across calls."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if getattr(self, "_drain", None) is None:
+            self._drained: list[str] = []
+            self._drain = threading.Thread(target=lambda: self._drained.append(self.stdout.read()), daemon=True)
+            self._drain.start()
+        self._drain.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+        if self._drain.is_alive():
+            raise subprocess.TimeoutExpired(self._proc.args, timeout)
+        self.wait(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+        return "".join(self._drained), None
 
     def kill(self) -> None:
         self._proc.kill()

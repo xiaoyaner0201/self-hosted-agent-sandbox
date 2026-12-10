@@ -267,3 +267,24 @@ written, deleted, entries = s11._apply_pulled(spool)
 assert (written, deleted, entries) == (0, 1, (0, 0)), (written, deleted, entries)
 assert not os.path.exists(os.path.join(root11, "gone.txt")) and os.path.exists(os.path.join(root11, "kept.txt"))
 print("empty changed.tar ok")
+
+# 12. KubectlExec.communicate(timeout=...) bounds draining too (Popen-like contract)
+import subprocess as _sp, time as _time
+spec_eo = importlib.util.spec_from_file_location("exec_output", os.path.join(here, "..", "src", "self_hosted_agent_sandbox", "exec_output.py"))
+eo = importlib.util.module_from_spec(spec_eo); spec_eo.loader.exec_module(eo)
+_t = _time.monotonic()
+try:
+    eo.spawn(["sleep", "3"]).communicate(timeout=0.2)
+    raise SystemExit("expected TimeoutExpired")
+except _sp.TimeoutExpired:
+    assert _time.monotonic() - _t < 2, _time.monotonic() - _t
+assert eo.spawn(["sh", "-c", "echo hi"]).communicate(timeout=10) == ("hi\n", None)
+# Popen's cleanup idiom: timeout -> kill -> communicate() again returns what was printed before
+_p = eo.spawn(["sh", "-c", "echo important output; sleep 30"])
+try:
+    _p.communicate(timeout=0.5)
+    raise SystemExit("expected TimeoutExpired")
+except _sp.TimeoutExpired:
+    _p.kill()
+assert _p.communicate(timeout=10)[0] == "important output\n", _p.communicate(timeout=10)
+print("communicate timeout ok")

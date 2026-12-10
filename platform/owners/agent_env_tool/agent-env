@@ -81,7 +81,7 @@ def _env_of(what: str) -> str:
 # Subcommands that write the shared prefix. Everything else (list, show, run, build, --version) runs unlocked.
 MUTATING = {
     "pip": {"install", "uninstall"},
-    "uv": {"install", "uninstall", "sync", "add", "remove", "venv"},
+    "uv": {"install", "uninstall", "upgrade", "sync", "add", "remove", "venv"},
     "npm": {"install", "i", "in", "add", "isntall", "uninstall", "remove", "rm", "r", "un", "unlink", "update", "up",
             "upgrade", "link", "ln", "ci"},
     "pnpm": {"add", "install", "i", "remove", "rm", "uninstall", "update", "up", "link"},

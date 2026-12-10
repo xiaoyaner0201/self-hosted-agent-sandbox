@@ -733,6 +733,8 @@ class Sandbox:
         """
         self._start()
         self._renew_ttl()
+        if getattr(self, "_suspended", False):
+            self.resume()
         if self._pull_pending:
             self._pull_code()
         self.before_command()
@@ -1822,6 +1824,11 @@ class Sandbox:
                 self._ensure_code_dirs(m.group(0))
             if not self._is_host_command(command, cwd or self.cwd):
                 self._start()
+        if self.started:
+            # A burst of short commands each ends before the keepalive's first tick: renew up front too.
+            self._renew_ttl()
+            if getattr(self, "_suspended", False):
+                self.resume()  # suspend() promises that the next command brings the sandbox back
         if self._pull_pending:
             self._pull_code()
         self._ensure_code_dirs(cwd or self.cwd)
