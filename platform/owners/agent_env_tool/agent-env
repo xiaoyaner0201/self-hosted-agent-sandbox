@@ -198,10 +198,38 @@ def lease_held(name: str) -> bool:
     return bool(me) and (Lease(name).owner() or {}).get("owner") == me
 
 
+def _borrow_path(owner: str) -> str:
+    # Sandbox-local (/tmp): borrowers are descendants of the holder, so they share this filesystem.
+    import hashlib
+    return os.path.join(os.environ.get("TMPDIR", "/tmp"), "agent-env-borrow-" + hashlib.sha256(owner.encode()).hexdigest()[:24])
+
+
+@contextlib.contextmanager
+def held_or_acquired(name: str):
+    """Run under ``name``: borrow an ancestor's live lease, else take our own.
+
+    A borrower holds a shared flock on the lease's borrow file for its whole run; the holder takes it exclusively
+    before releasing (see run_locked), so a background child that outlives its parent keeps the lease alive until it
+    is done. A borrower that gets the shared lock only after the release re-checks and takes its own lease."""
+    import fcntl
+    if lease_held(name):
+        f = open(_borrow_path(os.environ.get(_lease_var(name), "")), "a")
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            if lease_held(name):
+                yield
+                return
+        finally:
+            f.close()
+    with Lease(name):
+        yield
+
+
 def run_locked(name: str, cmd: list[str]) -> int:
     if lease_held(name):
         # Re-entrant: a locked install whose own scripts call the tool again (npm lifecycle, pip build backends).
-        return subprocess.call(cmd)
+        with held_or_acquired(name):
+            return subprocess.call(cmd)
     held = [h for h in os.environ.get("AGENT_ENV_HELD", "").split(",") if h and h != name]
     lease = Lease(name)
     waited = lease.acquire()
@@ -211,7 +239,14 @@ def run_locked(name: str, cmd: list[str]) -> int:
         os.environ[_lease_var(name)] = lease.me
         rc = subprocess.call(cmd)
     finally:
-        lease.release()
+        import fcntl
+        with open(_borrow_path(lease.me), "a") as borrow:
+            fcntl.flock(borrow, fcntl.LOCK_EX)  # wait for borrowers still running (e.g. a background pip)
+            lease.release()
+        try:
+            os.unlink(_borrow_path(lease.me))
+        except OSError:
+            pass
     _log("locked_run", lock=name, cmd=[os.path.basename(cmd[0])] + cmd[1:6], waited=round(waited, 2),
          secs=round(time.time() - t0, 2), rc=rc)
     return rc
@@ -253,7 +288,7 @@ def ensure_venv() -> None:
     """pip lives in the Agent's persistent venv (the image ships no pip). Create it once, under the python lease."""
     if _venv_ok():
         return
-    with (contextlib.nullcontext() if lease_held("python") else Lease("python")):  # re-entrant, like run_locked
+    with held_or_acquired("python"):  # re-entrant, like run_locked; the holder waits for us before releasing
         if _venv_ok():
             return
         uv = find_real("uv") or "/opt/agent-env/bin/uv"

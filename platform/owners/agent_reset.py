@@ -208,6 +208,25 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
         return 0, rec
 
     state.mkdir(parents=True, exist_ok=True)
+    # One reset per owner at a time, held until the marker is gone: otherwise a finishing reset removes the
+    # marker another reset still relies on while it empties env/.
+    reset_lock = open(state / "reset.lock", "a")
+    try:
+        fcntl.flock(reset_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        reset_lock.close()
+        rec.update(result="refused", error="another reset of this owner is running")
+        _audit(root, agent_root, rec)
+        return 3, rec
+    try:
+        return _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who,
+                             fp_before, pods_fn, settle_secs, force)
+    finally:
+        reset_lock.close()
+
+
+def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who, fp_before,
+                  pods_fn, settle_secs, force):
     marker = state / RESET_MARKER
     # Publish the marker under the gate lock owner_helper.prepare takes for its check + card registration:
     # after this, a prepare either registered its card before (seen below as in flight) or sees the marker.
