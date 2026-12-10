@@ -855,8 +855,8 @@ class Sandbox:
             except subprocess.TimeoutExpired:
                 pass
             time.sleep(min(poll, left()))
-        self._suspended = False
         self._after_resume()
+        self._suspended = False  # only now: a failed restoration stays retryable (next command resumes again)
         return time.monotonic() - t0
 
     def _queue_reason(self, timeout: float) -> str:

@@ -222,13 +222,19 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         waited += 2
     if waited:
         out["reset_wait_s"] = waited
-    if marker.exists():  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
-        log("prepare_refused_resetting", waited=waited)
-        return {"ok": False, "status": "resetting", "error": "owner environment reset in progress; retry later",
-                **out}
-    card_dir = odir / "cards" / card
-    card_dir.mkdir(parents=True, exist_ok=True)
-    (card_dir / "env-gate-passed").write_text(str(time.time()))
+    # Check and card registration under the owner's gate lock; reset publishes its marker under the same lock,
+    # so either reset sees this card in flight, or this prepare sees the marker. No interleaving admits both.
+    import fcntl
+    (odir / "env-state").mkdir(parents=True, exist_ok=True)
+    with open(odir / "env-state" / "gate.lock", "a") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        if marker.exists():  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
+            log("prepare_refused_resetting", waited=waited)
+            return {"ok": False, "status": "resetting", "error": "owner environment reset in progress; retry later",
+                    **out}
+        card_dir = odir / "cards" / card
+        card_dir.mkdir(parents=True, exist_ok=True)
+        (card_dir / "env-gate-passed").write_text(str(time.time()))
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:

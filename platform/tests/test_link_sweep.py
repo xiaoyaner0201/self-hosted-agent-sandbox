@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 PLAT = pathlib.Path(__file__).resolve().parent.parent
 for _p in (PLAT / "owners", PLAT):
@@ -356,11 +357,128 @@ class OwnerHelperFinish(Owners):
         self.assertEqual(res.get("status"), "resetting")
         self.assertFalse((self.a / "cards" / "c9" / "env-gate-passed").exists())
 
+    def test_reset_and_prepare_never_both_win(self):
+        """prepare stalls between its marker check and card registration while reset publishes its marker:
+        reset must see the card in flight (refuse), or prepare must see the marker (refuse). Never both pass."""
+        import threading, importlib
+        oh = self._helper()
+        os.environ["SCHEDULER_AGENT_DATA_ROOT"] = str(self.data)
+        sys.path.insert(0, str(PLAT / "owners"))
+        import agent_reset
+        importlib.reload(agent_reset)
+        entered, release = threading.Event(), threading.Event()
+        real_mkdir = pathlib.Path.mkdir
+        def slow_mkdir(p, *a, **k):  # stall prepare right before it registers its card
+            if p.name == "c7" and p.parent.name == "cards":
+                entered.set(); release.wait(5)
+            return real_mkdir(p, *a, **k)
+        res = {}
+        with unittest.mock.patch.object(pathlib.Path, "mkdir", slow_mkdir):
+            t = threading.Thread(target=lambda: res.setdefault("prep", oh.op_prepare(
+                {"owner": "agent:alpha", "card": "c7", "card_ref": "CARD-7", "task": "t7",
+                 "base_image": "registry.example/base:1", "reset_wait_s": 0}, b"")))
+            t.start()
+            self.assertTrue(entered.wait(5))
+            contending = threading.Event()
+            real_flock = agent_reset.fcntl.flock
+            def flock(f, op):  # reset reaches the gate lock prepare holds: signal, then block on it for real
+                if getattr(f, "name", "").endswith("gate.lock"):
+                    contending.set()
+                return real_flock(f, op)
+            r = threading.Thread(target=lambda: res.setdefault("reset", agent_reset.reset(
+                "alpha", False, "test", "race", restic_cfg_path="", pods_fn=lambda a: [], settle_secs=0)))
+            with unittest.mock.patch.object(agent_reset, "fcntl", unittest.mock.Mock(flock=flock, LOCK_EX=agent_reset.fcntl.LOCK_EX)):
+                r.start()
+                self.assertTrue(contending.wait(5), "reset never reached the gate lock")
+                self.assertFalse((self.a / "env-state" / "resetting").exists(), "marker published past the gate")
+                release.set(); t.join(10); r.join(10)
+        prep_ok = res["prep"].get("ok") is not False and (self.a / "cards" / "c7" / "env-gate-passed").exists()
+        rc, rec = res["reset"]
+        self.assertTrue(prep_ok, res["prep"])
+        self.assertEqual(rc, 3, rec)  # card in flight: reset refused, env/ untouched
+        self.assertIn("c7", rec.get("cards_in_flight", []))
+
     def test_bad_keep_refused(self):
         oh = self._helper()
         for bad in (["relative"], ["/a/../b"], ["/x"] * 65, "notalist"):
             with self.assertRaises(oh.Bad):
                 oh._paths({"link_keep": bad}, "link_keep")
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
+
+
+class AgentEnvVenvLease(unittest.TestCase):
+    def _mod(self):
+        import types
+        src = (PLAT / "owners" / "agent_env_tool" / "agent-env").read_text().split("\nif __name__")[0]
+        mod = types.ModuleType("agent_env_entry")
+        exec(compile(src, "agent-env", "exec"), mod.__dict__)
+        mod.LOCKS = tempfile.mkdtemp()
+        self.state = {"ok": False}
+        mod._venv_ok = lambda: self.state["ok"]
+        mod.find_real = lambda t: "/bin/true"
+        mod.subprocess = types.SimpleNamespace(run=lambda *a, **k: self.state.update(ok=True))
+        mod._log = lambda *a, **k: None
+        return mod
+
+    def _repair(self, mod, env):
+        """ensure_venv in a thread; True when it finished within 2 s (did not wait for the lease)."""
+        self.state["ok"] = False
+        errors = []
+        def work():
+            try:
+                mod.ensure_venv()
+            except BaseException as exc:  # surfaced below, not swallowed by the thread
+                errors.append(exc)
+        with unittest.mock.patch.dict(os.environ, env):
+            t = threading.Thread(target=work, daemon=True)
+            t.start()
+            t.join(2)
+        if errors:
+            raise errors[0]
+        if t.is_alive():
+            return False
+        self.assertTrue(self.state["ok"], "finished without repairing the venv")
+        return True
+
+    def test_venv_repair_reuses_a_live_held_lease(self):
+        mod = self._mod()
+        parent = mod.Lease("python")
+        parent.acquire()
+        env = {"AGENT_ENV_HELD": "python", mod._lease_var("python"): parent.me}
+        self.assertTrue(self._repair(mod, env), "an install holding the python lease must not wait for it again")
+        parent.release()
+
+    def test_lease_env_keys_are_distinct_and_valid(self):
+        mod = self._mod()
+        self.assertNotEqual(mod._lease_var("foo-bar"), mod._lease_var("foo_bar"))
+        for name in ("python", "a=b", "node-global", "x y", os.fsdecode(b"bad\xff")):
+            key = mod._lease_var(name)
+            self.assertRegex(key, r"^[A-Z_][A-Za-z0-9_]*$")
+            with unittest.mock.patch.dict(os.environ, {key: "v"}):
+                pass  # assignable
+
+    def test_odd_lock_name_runs_and_releases(self):
+        mod = self._mod()
+        with unittest.mock.patch.dict(os.environ, {}):
+            mod.subprocess = types_ns(call=lambda cmd: 0)
+            self.assertEqual(mod.run_locked("a=b", ["true"]), 0)
+        self.assertEqual(os.listdir(mod.LOCKS), [], "lease released")
+
+    def test_outlived_lease_is_not_reused(self):
+        # A child that outlived its locked parent keeps the variables; another sandbox now holds the lease.
+        mod = self._mod()
+        gone = mod.Lease("python")
+        gone.acquire()
+        gone.release()
+        other = mod.Lease("python")
+        other.acquire()
+        env = {"AGENT_ENV_HELD": "python", mod._lease_var("python"): gone.me}
+        self.assertFalse(self._repair(mod, env), "stale variables must not bypass another holder's lease")
+        other.release()
 
 
 if __name__ == "__main__":

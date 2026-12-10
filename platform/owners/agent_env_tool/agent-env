@@ -32,6 +32,7 @@ Usage:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -183,16 +184,31 @@ class Lease:
         self.release()
 
 
+def _lease_var(name: str) -> str:
+    # Hex of the full name: always a valid env key, and distinct names never share one (foo-bar vs foo_bar).
+    return "AGENT_ENV_LEASE_" + os.fsencode(name).hex()  # fsencode: undecodable bytes (surrogateescape) too
+
+
+def lease_held(name: str) -> bool:
+    """True only while an ancestor's lease is still live: the environment names it AND the lock file is still
+    owned by that lease. A child that outlived its locked parent keeps the variables but not the lock."""
+    if name not in os.environ.get("AGENT_ENV_HELD", "").split(","):
+        return False
+    me = os.environ.get(_lease_var(name), "")
+    return bool(me) and (Lease(name).owner() or {}).get("owner") == me
+
+
 def run_locked(name: str, cmd: list[str]) -> int:
-    held = os.environ.get("AGENT_ENV_HELD", "").split(",")
-    if name in held:
+    if lease_held(name):
         # Re-entrant: a locked install whose own scripts call the tool again (npm lifecycle, pip build backends).
         return subprocess.call(cmd)
-    os.environ["AGENT_ENV_HELD"] = ",".join([h for h in held if h] + [name])
+    held = [h for h in os.environ.get("AGENT_ENV_HELD", "").split(",") if h and h != name]
     lease = Lease(name)
     waited = lease.acquire()
     t0 = time.time()
     try:
+        os.environ["AGENT_ENV_HELD"] = ",".join(held + [name])
+        os.environ[_lease_var(name)] = lease.me
         rc = subprocess.call(cmd)
     finally:
         lease.release()
@@ -237,7 +253,7 @@ def ensure_venv() -> None:
     """pip lives in the Agent's persistent venv (the image ships no pip). Create it once, under the python lease."""
     if _venv_ok():
         return
-    with Lease("python"):
+    with (contextlib.nullcontext() if lease_held("python") else Lease("python")):  # re-entrant, like run_locked
         if _venv_ok():
             return
         uv = find_real("uv") or "/opt/agent-env/bin/uv"
