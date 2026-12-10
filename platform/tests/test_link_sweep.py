@@ -405,6 +405,11 @@ class OwnerHelperFinish(Owners):
                 oh._paths({"link_keep": bad}, "link_keep")
 
 
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
+
+
 class AgentEnvVenvLease(unittest.TestCase):
     def _mod(self):
         import types
@@ -422,19 +427,46 @@ class AgentEnvVenvLease(unittest.TestCase):
     def _repair(self, mod, env):
         """ensure_venv in a thread; True when it finished within 2 s (did not wait for the lease)."""
         self.state["ok"] = False
+        errors = []
+        def work():
+            try:
+                mod.ensure_venv()
+            except BaseException as exc:  # surfaced below, not swallowed by the thread
+                errors.append(exc)
         with unittest.mock.patch.dict(os.environ, env):
-            t = threading.Thread(target=mod.ensure_venv, daemon=True)
+            t = threading.Thread(target=work, daemon=True)
             t.start()
             t.join(2)
-        return not t.is_alive()
+        if errors:
+            raise errors[0]
+        if t.is_alive():
+            return False
+        self.assertTrue(self.state["ok"], "finished without repairing the venv")
+        return True
 
     def test_venv_repair_reuses_a_live_held_lease(self):
         mod = self._mod()
         parent = mod.Lease("python")
         parent.acquire()
-        env = {"AGENT_ENV_HELD": "python", "AGENT_ENV_LEASE_PYTHON": parent.me}
+        env = {"AGENT_ENV_HELD": "python", mod._lease_var("python"): parent.me}
         self.assertTrue(self._repair(mod, env), "an install holding the python lease must not wait for it again")
         parent.release()
+
+    def test_lease_env_keys_are_distinct_and_valid(self):
+        mod = self._mod()
+        self.assertNotEqual(mod._lease_var("foo-bar"), mod._lease_var("foo_bar"))
+        for name in ("python", "a=b", "node-global", "x y"):
+            key = mod._lease_var(name)
+            self.assertRegex(key, r"^[A-Z_][A-Za-z0-9_]*$")
+            with unittest.mock.patch.dict(os.environ, {key: "v"}):
+                pass  # assignable
+
+    def test_odd_lock_name_runs_and_releases(self):
+        mod = self._mod()
+        with unittest.mock.patch.dict(os.environ, {}):
+            mod.subprocess = types_ns(call=lambda cmd: 0)
+            self.assertEqual(mod.run_locked("a=b", ["true"]), 0)
+        self.assertEqual(os.listdir(mod.LOCKS), [], "lease released")
 
     def test_outlived_lease_is_not_reused(self):
         # A child that outlived its locked parent keeps the variables; another sandbox now holds the lease.
@@ -444,7 +476,7 @@ class AgentEnvVenvLease(unittest.TestCase):
         gone.release()
         other = mod.Lease("python")
         other.acquire()
-        env = {"AGENT_ENV_HELD": "python", "AGENT_ENV_LEASE_PYTHON": gone.me}
+        env = {"AGENT_ENV_HELD": "python", mod._lease_var("python"): gone.me}
         self.assertFalse(self._repair(mod, env), "stale variables must not bypass another holder's lease")
         other.release()
 

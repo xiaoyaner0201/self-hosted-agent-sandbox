@@ -185,7 +185,8 @@ class Lease:
 
 
 def _lease_var(name: str) -> str:
-    return "AGENT_ENV_LEASE_" + name.upper().replace("-", "_")
+    # Hex of the full name: always a valid env key, and distinct names never share one (foo-bar vs foo_bar).
+    return "AGENT_ENV_LEASE_" + name.encode().hex()
 
 
 def lease_held(name: str) -> bool:
@@ -204,10 +205,10 @@ def run_locked(name: str, cmd: list[str]) -> int:
     held = [h for h in os.environ.get("AGENT_ENV_HELD", "").split(",") if h and h != name]
     lease = Lease(name)
     waited = lease.acquire()
-    os.environ["AGENT_ENV_HELD"] = ",".join(held + [name])
-    os.environ[_lease_var(name)] = lease.me
     t0 = time.time()
     try:
+        os.environ["AGENT_ENV_HELD"] = ",".join(held + [name])
+        os.environ[_lease_var(name)] = lease.me
         rc = subprocess.call(cmd)
     finally:
         lease.release()
