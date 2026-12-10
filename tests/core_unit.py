@@ -279,4 +279,12 @@ try:
 except _sp.TimeoutExpired:
     assert _time.monotonic() - _t < 2, _time.monotonic() - _t
 assert eo.spawn(["sh", "-c", "echo hi"]).communicate(timeout=10) == ("hi\n", None)
+# Popen's cleanup idiom: timeout -> kill -> communicate() again returns what was printed before
+_p = eo.spawn(["sh", "-c", "echo important output; sleep 30"])
+try:
+    _p.communicate(timeout=0.5)
+    raise SystemExit("expected TimeoutExpired")
+except _sp.TimeoutExpired:
+    _p.kill()
+assert _p.communicate(timeout=10)[0] == "important output\n", _p.communicate(timeout=10)
 print("communicate timeout ok")
