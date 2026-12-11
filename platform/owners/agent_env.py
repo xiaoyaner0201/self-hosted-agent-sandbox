@@ -318,18 +318,34 @@ def home_cache_dirs(owner_root: pathlib.Path, home: pathlib.Path | None = None) 
 
 
 def _mount_point_owned(home: pathlib.Path, rel: str) -> bool:
-    """mkdir + chown every component of home/rel (never through a link); False when one is a link or not a directory."""
-    cur = home
-    for part in pathlib.PurePosixPath(rel).parts:
-        cur = cur / part
-        try:
-            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+    """mkdir + chown every component of home/rel, each relative to the descriptor of the one above it, opened without
+    following a link (HOME is shared with running sandboxes: a component may be swapped for a link at any moment).
+    False when one is a link or not a directory, or cannot be created (e.g. a run left ~/.local 0555): that cache is
+    then simply not mounted and prepare goes on."""
+    fd = _open_dir_nofollow(home, ())
+    if fd is None:
+        return False
+    try:
+        for part in pathlib.PurePosixPath(rel).parts:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            except OSError:
                 return False
-            if _mkdir_owned(cur) is None:
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
                 return False
-        except OSError:  # e.g. a run left ~/.local 0555: this cache is simply not mounted, prepare goes on
-            return False
-    return True
+            os.close(fd)
+            fd = nfd
+            try:
+                os.fchown(fd, UID, GID)
+            except OSError:
+                pass
+        return True
+    finally:
+        os.close(fd)
 
 
 def ensure_shared(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> pathlib.Path | None:
@@ -648,7 +664,9 @@ def mount_mode(env: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
 def write_readonly_marker(env: pathlib.Path, readonly: bool, reason: str) -> None:
     """<dir>/.readonly with the reason, or removed. The directory may be a HOME other running sandboxes write into, so
     the marker is written relative to a descriptor of the directory (opened without following a link) and created
-    under a fresh name, then renamed over: a link planted at .readonly is replaced, never written through."""
+    under a fresh name, then renamed over: a link planted at .readonly is replaced, never written through.
+    The marker only informs the run; it never decides the mount mode, so failing to write it (e.g. a directory left
+    0555) is not an error for the caller."""
     fd = _open_dir_nofollow(env, ())
     if fd is None:
         return
@@ -656,17 +674,25 @@ def write_readonly_marker(env: pathlib.Path, readonly: bool, reason: str) -> Non
         if readonly:
             tmp = f".readonly.{os.getpid()}.tmp"
             try:
-                os.unlink(tmp, dir_fd=fd)
-            except FileNotFoundError:
-                pass
-            wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
-            with os.fdopen(wfd, "w") as f:
-                f.write(reason + "\n")
-            os.replace(tmp, ".readonly", src_dir_fd=fd, dst_dir_fd=fd)
+                try:
+                    os.unlink(tmp, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+                with os.fdopen(wfd, "w") as f:
+                    f.write(reason + "\n")
+                os.replace(tmp, ".readonly", src_dir_fd=fd, dst_dir_fd=fd)
+            except OSError:
+                try:  # the directory is not writable: update an existing regular marker in place (never a link)
+                    wfd = os.open(".readonly", os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=fd)
+                    with os.fdopen(wfd, "w") as f:
+                        f.write(reason + "\n")
+                except OSError:
+                    pass
         else:
             try:
                 os.unlink(".readonly", dir_fd=fd)
-            except FileNotFoundError:
+            except OSError:
                 pass
     finally:
         os.close(fd)

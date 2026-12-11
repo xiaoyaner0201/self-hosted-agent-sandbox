@@ -25,9 +25,10 @@ SECRET_ENV_GLOBS = ("*_TOKEN", "*TOKEN", "*_KEY", "*_KEYS", "*_SECRET", "*SECRET
 _LABEL_VALUE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DNS_RE = re.compile(r"[^a-z0-9-]+")
 _PATH_TYPES = ("Directory", "DirectoryOrCreate", "File", "FileOrCreate", "")
-# label key: [DNS subdomain prefix "/"] name. The prefix is dot-separated DNS labels (each 1-63, no leading/trailing
-# "-"), 253 characters at most; checked by _sel_key_ok.
-_SEL_PREFIX_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# label key: [DNS subdomain prefix "/"] name. The prefix is dot-separated non-empty labels of [a-z0-9-] that neither
+# start nor end with "-", 253 characters in all (Kubernetes IsDNS1123Subdomain: no per-label length cap); the name is
+# at most 63. Checked by _sel_key_ok.
+_SEL_PREFIX_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 _SEL_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
 
 

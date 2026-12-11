@@ -273,86 +273,105 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
 
 def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who, fp_before,
                   pods_fn, settle_secs, force, all_targets, home_only, sdir=None, sstate=None):
-    marker = state / RESET_MARKER
-    markers = [marker]
+    markers: list[pathlib.Path] = []
     # Publish the marker under the gate lock owner_helper.prepare takes for its check + card registration:
     # after this, a prepare either registered its card before (seen below as in flight) or sees the marker.
     # With a shared data root the same is done under the shared gate, which prepare on every host takes too.
+    # Every marker attempted is withdrawn in the finally below, also when publishing one of them fails.
     gates = [state] + ([sstate] if sstate is not None else [])
-    for g in gates:
-        with open(g / "gate.lock", "a") as gate:
-            fcntl.flock(gate, fcntl.LOCK_EX)
-            m = g / RESET_MARKER
-            m.write_text(json.dumps({"t": _now(), "by": by, "pid": os.getpid()}))
-            if m not in markers:
-                markers.append(m)
     try:
-        time.sleep(settle_secs)  # a launcher that read the marker just before it appeared has created its Pod by now
-        pods = pods_fn(agent)
-        # A launcher that passed the marker gate drops <card>/env-gate-passed before creating its Pod; the finisher
-        # removes the card dir at the very end. Launchers still waiting at the gate have no such file and are fine.
-        # --force skips this for dirs leaked by a crashed launcher (running Pods are never ignored).
-        cards_dir = agent_root / "cards"
-        in_flight = sorted(x.name for x in cards_dir.iterdir() if (x / "env-gate-passed").exists()) \
-            if cards_dir.is_dir() else []
-        if sstate is not None and (sstate / "cards").is_dir():  # runs admitted on any host
-            in_flight = sorted(set(in_flight) | {x.name for x in (sstate / "cards").iterdir()})
-        rec["cards_in_flight"] = in_flight
-        if pods or (in_flight and not force):
-            rec.update(result="refused", error="sandbox running or card in flight", running_pods=pods)
-            _audit(root, agent_root, rec)
-            return 3, rec
-        # choose again now that no run can be admitted: a run admitted before the marker may have created HOME
-        targets = {n: d for n, d in all_targets.items() if d.is_dir() and not d.is_symlink()}
-        rec["before"] = {n: _tree_stats(d) for n, d in targets.items()}
-        if not targets:  # nothing there to clear (e.g. HOME never created, or a planted link the sweep removes)
-            rec.update(result="ok", removed_top_entries={}, note="nothing to clear")
-            _audit(root, agent_root, rec)
-            return 0, rec
-        if not cfg_path or not os.path.exists(cfg_path):
-            rec.update(result="refused", error="no restic config: will not clear without a forensic snapshot")
-            _audit(root, agent_root, rec)
-            return 4, rec
-        cfg = json.loads(pathlib.Path(cfg_path).read_text())
-        t0 = time.time()
         try:
-            snap = cold_store.snapshot_paths(cfg, who.id if is_agent else who.key, [str(d) for d in targets.values()],
-                                             tags=["kind:agent-env-reset", f"owner:{who.key}", "forensic"]
-                                             + ([f"agent:{who.id}"] if is_agent else []),
-                                             excludes=[str(env / ".locks")])
-        except Exception as exc:  # noqa: BLE001
-            rec.update(result="error", error=f"snapshot failed, nothing cleared: {str(exc)[:300]}")
+            for g in gates:
+                m = g / RESET_MARKER
+                markers.append(m)
+                with open(g / "gate.lock", "a") as gate:
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                    m.write_text(json.dumps({"t": _now(), "by": by, "pid": os.getpid()}))
+        except OSError as exc:
+            rec.update(result="error", error=f"could not publish the reset marker, nothing cleared: {str(exc)[:200]}")
             _audit(root, agent_root, rec)
             return 4, rec
-        if not snap.get("ok") or not snap.get("snapshot_id"):
-            rec.update(result="error", error=f"snapshot not confirmed, nothing cleared: {snap}")
-            _audit(root, agent_root, rec)
-            return 4, rec
-        rec["snapshot"] = {"id": snap["snapshot_id"], "secs": round(time.time() - t0, 1),
-                           "data_added": snap.get("data_added"), "tag": "kind:agent-env-reset"}
-
-        removed = {n: _empty_dir(d) for n, d in targets.items()}
-        if sdir is not None and "home" in targets:
-            # every host's HOME usage record now describes a HOME that no longer exists
-            rec["home_generation"] = agent_env.bump_home_generation(sdir)
-        for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
-            (state / name).unlink(missing_ok=True)
-        if not home_only:
-            agent_env.ensure_dirs(agent_root)  # recreate env/.locks .log bin with the sandbox uid
-        rec["removed_top_entries"] = removed
-        rec["after"] = {n: _tree_stats(d) for n, d in targets.items()}
-        fp_after = _fingerprints(agent_root)
-        rec["stores_after"] = fp_after
-        if fp_after != fp_before:
-            rec.update(result="error", error="a store changed during reset")
-            _audit(root, agent_root, rec)
-            return 5, rec
-        rec["result"] = "ok"
-        _audit(root, agent_root, rec)
-        return 0, rec
+        return _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, who, fp_before,
+                            pods_fn, settle_secs, force, all_targets, home_only, sdir, sstate)
     finally:
         for m in reversed(markers):
-            m.unlink(missing_ok=True)
+            try:
+                m.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, who, fp_before,
+                 pods_fn, settle_secs, force, all_targets, home_only, sdir, sstate):
+    """The reset proper, run while this reset's markers are published (see _reset_locked)."""
+    time.sleep(settle_secs)  # a launcher that read the marker just before it appeared has created its Pod by now
+    pods = pods_fn(agent)
+    # A launcher that passed the marker gate drops <card>/env-gate-passed before creating its Pod; the finisher
+    # removes the card dir at the very end. Launchers still waiting at the gate have no such file and are fine.
+    # --force skips this for dirs leaked by a crashed launcher (running Pods are never ignored).
+    cards_dir = agent_root / "cards"
+    in_flight = sorted(x.name for x in cards_dir.iterdir() if (x / "env-gate-passed").exists()) \
+        if cards_dir.is_dir() else []
+    if sstate is not None and (sstate / "cards").is_dir():  # runs admitted on any host
+        in_flight = sorted(set(in_flight) | {x.name for x in (sstate / "cards").iterdir()})
+    rec["cards_in_flight"] = in_flight
+    if pods or (in_flight and not force):
+        rec.update(result="refused", error="sandbox running or card in flight", running_pods=pods)
+        _audit(root, agent_root, rec)
+        return 3, rec
+    # choose again now that no run can be admitted: a run admitted before the marker may have created HOME
+    targets = {n: d for n, d in all_targets.items() if d.is_dir() and not d.is_symlink()}
+    rec["before"] = {n: _tree_stats(d) for n, d in targets.items()}
+    if not targets:  # nothing there to clear (e.g. HOME never created, or a planted link the sweep removes)
+        # the HOME is empty from now on: usage recorded before (here or, shared, on another host) is void
+        (state / "home-usage.json").unlink(missing_ok=True)
+        if sdir is not None and "home" in all_targets and not sdir.is_symlink():
+            rec["home_generation"] = agent_env.bump_home_generation(sdir)
+        rec.update(result="ok", removed_top_entries={}, note="nothing to clear")
+        _audit(root, agent_root, rec)
+        return 0, rec
+    if not cfg_path or not os.path.exists(cfg_path):
+        rec.update(result="refused", error="no restic config: will not clear without a forensic snapshot")
+        _audit(root, agent_root, rec)
+        return 4, rec
+    cfg = json.loads(pathlib.Path(cfg_path).read_text())
+    t0 = time.time()
+    try:
+        snap = cold_store.snapshot_paths(cfg, who.id if is_agent else who.key, [str(d) for d in targets.values()],
+                                         tags=["kind:agent-env-reset", f"owner:{who.key}", "forensic"]
+                                         + ([f"agent:{who.id}"] if is_agent else []),
+                                         excludes=[str(env / ".locks")])
+    except Exception as exc:  # noqa: BLE001
+        rec.update(result="error", error=f"snapshot failed, nothing cleared: {str(exc)[:300]}")
+        _audit(root, agent_root, rec)
+        return 4, rec
+    if not snap.get("ok") or not snap.get("snapshot_id"):
+        rec.update(result="error", error=f"snapshot not confirmed, nothing cleared: {snap}")
+        _audit(root, agent_root, rec)
+        return 4, rec
+    rec["snapshot"] = {"id": snap["snapshot_id"], "secs": round(time.time() - t0, 1),
+                       "data_added": snap.get("data_added"), "tag": "kind:agent-env-reset"}
+
+    removed = {n: _empty_dir(d) for n, d in targets.items()}
+    if sdir is not None and "home" in targets:
+        # every host's HOME usage record now describes a HOME that no longer exists
+        rec["home_generation"] = agent_env.bump_home_generation(sdir)
+    for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
+        (state / name).unlink(missing_ok=True)
+    if not home_only:
+        agent_env.ensure_dirs(agent_root)  # recreate env/.locks .log bin with the sandbox uid
+    rec["removed_top_entries"] = removed
+    rec["after"] = {n: _tree_stats(d) for n, d in targets.items()}
+    fp_after = _fingerprints(agent_root)
+    rec["stores_after"] = fp_after
+    if fp_after != fp_before:
+        rec.update(result="error", error="a store changed during reset")
+        _audit(root, agent_root, rec)
+        return 5, rec
+    rec["result"] = "ok"
+    _audit(root, agent_root, rec)
+    return 0, rec
+
 
 
 def _git(repo: pathlib.Path, *a: str, check: bool = True):

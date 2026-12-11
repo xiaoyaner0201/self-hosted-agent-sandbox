@@ -173,6 +173,27 @@ class SharedRoot(unittest.TestCase):
         self.assertFalse(agent_env.home_mount_mode(h, 10, self.o, agent_env.home_generation(self.s))[0])
 
 
+    def test_mount_point_creation_never_follows_a_swapped_component(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        victim = self.t / "victim"
+        victim.mkdir()
+        os.symlink(victim, h / ".local")  # a running sandbox swapped ~/.local for a link
+        self.assertFalse(agent_env._mount_point_owned(h, ".local/share/pnpm/store"))
+        self.assertEqual(list(victim.iterdir()), [])
+        self.assertTrue(agent_env._mount_point_owned(h, ".cache"))
+
+    def test_marker_failure_does_not_fail_and_updates_an_existing_regular_marker(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        h = agent_env.ensure_home(self.o, self.s)
+        (h / ".readonly").write_text("old\n")
+        os.chmod(h, 0o555)
+        try:
+            agent_env.write_readonly_marker(h, True, "over quota")  # no exception
+            self.assertIn("over quota", (h / ".readonly").read_text())
+        finally:
+            os.chmod(h, 0o755)
+
     def test_fixown_walks_the_shared_home_and_area(self):
         sys.path.insert(0, str(PLAT))
         import sys_helper
@@ -261,6 +282,36 @@ class SharedReset(unittest.TestCase):
         rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
                                 home_only=True)
         self.assertEqual(rc, 0, rec)
+        self.assertNotEqual(agent_env.home_generation(s), g0)
+
+    def test_failed_shared_marker_publication_withdraws_the_local_one(self):
+        o = self.data / "owners" / "agent" / "dev-a"
+        agent_env.ensure_dirs(o)
+        self._shared_owner("dev-a")
+        real_open = open
+        shared_gate = str(agent_env.shared_owner_dir(self.jfs, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR
+                          / "gate.lock")
+
+        def failing_open(p, *a, **kw):
+            if str(p) == shared_gate:
+                raise OSError("shared filesystem gone")
+            return real_open(p, *a, **kw)
+        with mock.patch("builtins.open", failing_open):
+            rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 4, rec)
+        self.assertFalse((o / "env-state" / "resetting").exists())
+
+    def test_nothing_to_clear_still_voids_the_usage_record(self):
+        o = self.data / "owners" / "agent" / "dev-c"
+        agent_env.ensure_dirs(o)
+        s = agent_env.shared_owner_dir(self.jfs, "owners/agent/dev-c")
+        s.mkdir(parents=True)
+        (o / "env-state" / "home-usage.json").write_text('{"bytes": 99999999999}')
+        g0 = agent_env.home_generation(s)
+        rc, rec = self.ar.reset("dev-c", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                home_only=True)
+        self.assertEqual(rc, 0, rec)
+        self.assertFalse((o / "env-state" / "home-usage.json").exists())
         self.assertNotEqual(agent_env.home_generation(s), g0)
 
     def test_nothing_to_clear_succeeds_without_a_snapshot(self):
