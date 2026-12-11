@@ -554,6 +554,56 @@ def post_home(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | N
     return res
 
 
+SHARED_QUOTA_DEFAULT = 5 * 2**30
+
+
+def _shared_usage_file(owner_root: pathlib.Path) -> pathlib.Path:
+    d = owner_root / "env-state"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "shared-usage.json"
+
+
+def shared_mount_mode(owner_root: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
+    """(readonly, reason) for the owner's shared area in the next sandbox, from the usage the last finisher recorded
+    (in env-state/, never mounted, so a run cannot forge it). Nothing in shared/ is rebuildable, so nothing is pruned:
+    over quota the area is mounted read-only until the owner clears it."""
+    try:
+        u = json.loads(_shared_usage_file(owner_root).read_text())
+    except (OSError, ValueError):
+        u = {}
+    if quota_bytes and u.get("bytes", 0) > quota_bytes:
+        return True, (f"The shared area is {u['bytes'] / 2**30:.1f} GiB, over its {quota_bytes / 2**30:.1f} GiB quota; "
+                      f"mounted read-only. Remove files you no longer hand between runs, or ask the owner to raise it.")
+    return False, ""
+
+
+def post_shared(owner_root: pathlib.Path, shared: pathlib.Path, quota_bytes: int) -> dict:
+    """After the run: measure the shared area and record it for the next ``shared_mount_mode`` (never pruned)."""
+    used = du_bytes(shared) if shared.is_dir() and not shared.is_symlink() else 0
+    _shared_usage_file(owner_root).write_text(json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()}))
+    return {"bytes": used, "next_readonly": bool(quota_bytes and used > quota_bytes)}
+
+
+def usage_report(owner_root: pathlib.Path) -> dict:
+    """What the owner's finishers last recorded, per layer, for a dashboard: env (local), home and shared (synced when
+    the host has a shared data root), plus the owner's own Maven/Gradle tails (local, rebuildable). Read only from
+    env-state/ and the tails, never from inside a sandbox's view. Missing layers are omitted."""
+    out: dict = {}
+    st = owner_root / "env-state"
+    for layer, name in (("env", "usage.json"), ("home", "home-usage.json"), ("shared", "shared-usage.json")):
+        try:
+            u = json.loads((st / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(u, dict) and isinstance(u.get("bytes"), int):
+            out[layer] = {"bytes": u["bytes"], "quota": int(u.get("quota") or 0), "t": float(u.get("t") or 0)}
+    for layer, rel in (("m2_tail", "m2-tail"), ("gradle_tail", "gradle-tail")):
+        d = owner_root / rel
+        if d.is_dir() and not d.is_symlink():
+            out[layer] = {"bytes": du_bytes(d)}
+    return out
+
+
 def snapshot_excludes(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> list[str]:
     """Absolute exclude paths for a snapshot of env/ (+ home/): caches and run-local state. ``shared_root``: the
     owner's directory on the shared data root, where its HOME then lives."""

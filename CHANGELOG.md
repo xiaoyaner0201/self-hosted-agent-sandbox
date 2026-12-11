@@ -10,8 +10,19 @@
   (no anonymous checksum) stays in its owner's tail. Never replaces, skips links / SNAPSHOT / resolver bookkeeping;
   `enforce_quota` evicts version directories oldest-admitted first; `state/stats.jsonl` gets one line per run
   (downloaded, promoted, refused by reason). The owner id `_depcache` is reserved.
-- `owner_helper.py`: `prepare` with `depcache` answers `depcache_m2`; `finish` with `depcache` promotes and enforces
-  `depcache_quota_bytes`. Unset = unchanged.
+- `depcache.enforce_versions(keep)`: the layer's eviction rule is by version, not by size: keep the newest `keep`
+  versions of every artifact the layer admitted (Maven-like ordering: 1.10 > 1.9, 1.0-RC1 < 1.0, SR8 < SR12), remove
+  older version directories, never through a link, never a directory the layer did not admit. `enforce_quota` stays
+  as an optional hard cap (off by default).
+- `owner_helper.py`: `prepare` with `depcache` answers `depcache_m2`; `finish` with `depcache` promotes, keeps
+  `depcache_keep_versions` (default 3) and applies `depcache_quota_bytes` when set (default 0 = no cap). Unset =
+  unchanged.
+- Per-owner shared area quota: `prepare`/`finish` take `shared_quota_bytes` (default 0 = none, as before).
+  `finish` records the shared area's size in `env-state/shared-usage.json`; over quota the next `prepare` answers
+  `shared_readonly` (+ reason, also written to `shared/.readonly`) and the caller mounts it read-only. Nothing in
+  shared/ is pruned (none of it is rebuildable).
+- `agent_env.usage_report(owner_root)` / `finish` → `usage`: per-layer bytes and quota the finishers recorded (env,
+  home, shared) plus the owner's Maven/Gradle tails, for a per-owner usage dashboard.
 - `agent_env.sandbox_env`: `pnpm_config_store_dir` and `npm_config_store_dir` = `<env>/cache/pnpm-store` (pnpm 11 reads
   only the first, pnpm 10 only the second; Agents often install their own pnpm 10). pnpm otherwise puts its store at the root of
   the mount that holds the project (the run's own directory), so nothing was ever reused across runs.

@@ -302,6 +302,42 @@ class Helper(unittest.TestCase):
         self.assertTrue((home / ".readonly").is_file())
 
 
+    def test_shared_quota_and_usage_report(self):
+        # shared/ has no rebuildable part: over quota the next run gets it read-only (marker inside, decision outside);
+        # no quota requested (older callers) = never read-only. finish reports every layer's usage for a dashboard.
+        base = dict(owner="agent:dev-s", card="c1-ssss", card_ref="T-1", base_image="img:1", agent_env=True)
+        r = self._call("prepare", **base, shared_quota_bytes=1000)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(r["shared_readonly"])
+        shared = pathlib.Path(r["shared"])
+        (shared / "handoff.bin").write_bytes(b"x" * 5000)
+        f = self._call("finish", owner="agent:dev-s", card="c1-ssss", card_ref="T-1", task="t1", shared_quota_bytes=1000)
+        self.assertTrue(f["ok"], f)
+        self.assertGreaterEqual(f["shared_bytes"], 5000)
+        self.assertEqual(sorted(f["usage"]), ["env", "gradle_tail", "m2_tail", "shared"])
+        self.assertEqual(f["usage"]["shared"]["quota"], 1000)
+        r = self._call("prepare", **dict(base, card="c2-ssss"), shared_quota_bytes=1000)
+        self.assertTrue(r["shared_readonly"])
+        self.assertIn("quota", r["shared_readonly_reason"])
+        self.assertTrue((shared / ".readonly").is_file())
+        self.assertTrue((shared / "handoff.bin").is_file())  # never pruned
+        r = self._call("prepare", **dict(base, card="c3-ssss"))  # caller without a shared quota
+        self.assertFalse(r["shared_readonly"])
+        (shared / "handoff.bin").unlink()
+        f = self._call("finish", owner="agent:dev-s", card="c3-ssss", card_ref="T-3", task="t3", shared_quota_bytes=1000)
+        r = self._call("prepare", **dict(base, card="c4-ssss"), shared_quota_bytes=1000)
+        self.assertFalse(r["shared_readonly"])
+        self.assertFalse((shared / ".readonly").exists())
+
+    def test_usage_report_reads_only_recorded_state(self):
+        o = self.t / "owners" / "agent" / "dev-u"
+        (o / "env-state").mkdir(parents=True)
+        (o / "env-state" / "usage.json").write_text(json.dumps({"bytes": 7, "quota": 20, "t": 1.0}))
+        (o / "env-state" / "home-usage.json").write_text("not json")
+        rep = agent_env.usage_report(o)
+        self.assertEqual(rep, {"env": {"bytes": 7, "quota": 20, "t": 1.0}})
+
+
 class RepoConfig(unittest.TestCase):
     def setUp(self):
         self.t = pathlib.Path(tempfile.mkdtemp())

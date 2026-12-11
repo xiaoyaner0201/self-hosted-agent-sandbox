@@ -21,8 +21,11 @@ sandbox is gone by now anyway). Existing files are never replaced. Links, SNAPSH
 oversized files and anything outside ``groupId/artifactId/version/file`` are skipped.
 
 Each call writes one line to state/stats.jsonl: files the run downloaded (fewer = more hits in the owner's tail or the
-shared tail), promoted, refused by reason, layer size. Quota: oldest-admitted version directories are evicted first
-(reads inside gVisor do not update atime on the host, so "least recently used" is not observable here).
+shared tail), promoted, refused by reason, layer size. Eviction is by version, not by size: ``enforce_versions`` keeps
+the newest N versions of every artifact (groupId/artifactId) and removes older version directories, so the layer holds
+"what current projects build against" and its size follows from that. ``enforce_quota`` (oldest-admitted first) stays
+as an optional hard cap, off unless the caller sets one. Neither can use "least recently used": reads inside gVisor do
+not update atime on the host.
 
 Everything here runs in the scheduler (same-host finisher, or the owner helper after it dropped to the sandbox uid),
 never in a sandbox. Standard library only.
@@ -31,10 +34,12 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import time
 import urllib.error
@@ -299,6 +304,98 @@ def _stat_line(data_root, rec: dict) -> None:
         f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **rec}, ensure_ascii=False) + "\n")
 
 
+_VSPLIT = re.compile(r"[.\-_+]")
+_QUALIFIER = {"alpha": -5, "a": -5, "beta": -4, "b": -4, "milestone": -3, "m": -3, "rc": -2, "cr": -2, "snapshot": -1,
+              "": 0, "ga": 0, "final": 0, "release": 0, "sp": 1}
+
+
+def _vparts(v: str) -> list[tuple]:
+    out = []
+    for part in _VSPLIT.split(v.lower()):
+        m = re.fullmatch(r"([a-z]*)(\d*)", part)
+        if part.isdigit():
+            out.append((1, int(part), ""))
+        elif m and m.group(1) in _QUALIFIER:
+            out.append((0, _QUALIFIER[m.group(1)], m.group(2).zfill(9)))
+        elif m:
+            out.append((0, 2, m.group(1) + "\0" + m.group(2).zfill(9)))  # SR8 < SR12
+        else:
+            out.append((0, 2, part))
+    return out
+
+
+def _vcmp(a: str, b: str) -> int:
+    """Close to Maven's ComparableVersion for the cases that matter here: numeric parts compare as numbers
+    (1.10 > 1.9), a missing part counts as 0 / \"release\" (1.0 == 1.0.0), a pre-release qualifier sorts before the
+    release (1.0-RC1 < 1.0 < 1.0.1), unknown words after it. A misjudged pair only decides which of two near versions
+    is kept; never which file is trusted."""
+    pa, pb = _vparts(a), _vparts(b)
+    for i in range(max(len(pa), len(pb))):
+        x = pa[i] if i < len(pa) else None
+        y = pb[i] if i < len(pb) else None
+        if x is None:
+            x = (1, 0, "") if y[0] == 1 else (0, 0, "")
+        if y is None:
+            y = (1, 0, "") if x[0] == 1 else (0, 0, "")
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+version_key = functools.cmp_to_key(_vcmp)
+
+
+def enforce_versions(data_root: str | os.PathLike, keep: int) -> dict:
+    """Keep the newest ``keep`` versions of every artifact the layer admitted; remove older version directories.
+    Only directories this module admitted are ever removed (admitted.jsonl), never through a link. keep <= 0 = off."""
+    dest = maven_dir(data_root)
+    out = {"kept_per_artifact": keep, "evicted_dirs": 0, "evicted_bytes": 0}
+    if keep <= 0 or not dest.is_dir() or dest.is_symlink():
+        return out
+    with _locked(data_root):
+        order = _admission_order(data_root)
+        by_ga: dict[str, list[str]] = {}
+        for vdir in order:
+            ga, _sep, ver = vdir.rpartition("/")
+            if ga and (dest / vdir).is_dir():
+                by_ga.setdefault(ga, []).append(ver)
+        for ga, vers in by_ga.items():
+            if len(vers) <= keep:
+                continue
+            vers.sort(key=lambda v: (version_key(v), order[f"{ga}/{v}"]), reverse=True)
+            for ver in vers[keep:]:
+                p = dest / ga / ver
+                if _linked(p, dest):
+                    continue
+                n = du_bytes(p)
+                shutil.rmtree(p, ignore_errors=True)
+                out["evicted_dirs"] += 1
+                out["evicted_bytes"] += n
+        _rewrite_admitted(data_root, order)
+    if out["evicted_dirs"]:
+        _stat_line(data_root, {"ev": "versions", **out})
+    return out
+
+
+def _admission_order(data_root) -> dict[str, float]:
+    order: dict[str, float] = {}
+    with contextlib.suppress(OSError):
+        for line in (_state(data_root) / "admitted.jsonl").read_text().splitlines():
+            with contextlib.suppress(ValueError, KeyError, TypeError):
+                r = json.loads(line)
+                order.setdefault(str(r["dir"]), float(r["t"]))
+    return order
+
+
+def _rewrite_admitted(data_root, order: dict[str, float]) -> None:
+    dest = maven_dir(data_root)
+    log = _state(data_root) / "admitted.jsonl"
+    kept = {k: v for k, v in order.items() if (dest / k).is_dir()}
+    tmp = log.with_suffix(".tmp")
+    tmp.write_text("".join(json.dumps({"t": t, "dir": d}) + "\n" for d, t in sorted(kept.items(), key=lambda kv: kv[1])))
+    os.replace(tmp, log)
+
+
 def du_bytes(p: pathlib.Path) -> int:
     total = 0
     for root, dirs, files in os.walk(p):
@@ -322,13 +419,7 @@ def enforce_quota(data_root: str | os.PathLike, quota_bytes: int, low_water: flo
         out["bytes"] = used
         if used <= quota_bytes:
             return out
-        order: dict[str, float] = {}
-        log = _state(data_root) / "admitted.jsonl"
-        with contextlib.suppress(OSError):
-            for line in log.read_text().splitlines():
-                with contextlib.suppress(ValueError):
-                    r = json.loads(line)
-                    order.setdefault(r["dir"], r["t"])
+        order = _admission_order(data_root)
         target = int(quota_bytes * low_water)
         for vdir, _t in sorted(order.items(), key=lambda kv: kv[1]):
             if used <= target:
@@ -341,10 +432,7 @@ def enforce_quota(data_root: str | os.PathLike, quota_bytes: int, low_water: flo
             used -= n
             out["evicted_dirs"] += 1
             out["evicted_bytes"] += n
-        kept = {k: v for k, v in order.items() if (dest / k).is_dir()}
-        tmp = log.with_suffix(".tmp")
-        tmp.write_text("".join(json.dumps({"t": t, "dir": d}) + "\n" for d, t in sorted(kept.items(), key=lambda kv: kv[1])))
-        os.replace(tmp, log)
+        _rewrite_admitted(data_root, order)
         out["bytes"] = used
     _stat_line(data_root, {"ev": "quota", **out})
     return out

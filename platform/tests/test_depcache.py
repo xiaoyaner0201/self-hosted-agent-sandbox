@@ -204,6 +204,50 @@ class Layer(unittest.TestCase):
         self.assertLessEqual(res["bytes"], 2700)
         self.assertEqual(depcache.usage(self.data)["files"], 2)
 
+    def test_versions_keep_newest_per_artifact(self):
+        # 5 versions of one artifact + 1 of another; keep 3 -> the 3 highest versions survive whatever the admission
+        # order; the single-version artifact is untouched; directories nobody admitted are never removed
+        for v in ("1.10", "1.9", "2.0.0-M1", "1.0", "2.0.0"):
+            rel = f"org/v/lib/{v}/lib-{v}.jar"
+            data = v.encode() * 100
+            put(self.card, rel, data); self.publish(rel, data)
+        other = "org/v/other/0.1/other-0.1.jar"
+        put(self.card, other, b"o" * 100); self.publish(other, b"o" * 100)
+        self.promote()
+        stray = depcache.maven_dir(self.data) / "org/v/lib/0.5"
+        stray.mkdir(parents=True)  # not admitted by the layer: never touched
+        res = depcache.enforce_versions(self.data, 3)
+        dest = depcache.maven_dir(self.data) / "org/v/lib"
+        self.assertEqual(res["evicted_dirs"], 2, res)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), sorted(["0.5", "1.10", "2.0.0-M1", "2.0.0"]))
+        self.assertTrue((depcache.maven_dir(self.data) / other).is_file())
+        admitted = (self.data / "_depcache/state/admitted.jsonl").read_text()
+        self.assertNotIn("org/v/lib/1.9", admitted)
+        self.assertEqual(depcache.enforce_versions(self.data, 0)["evicted_dirs"], 0)  # 0 = off
+        self.assertEqual(depcache.enforce_versions(self.data, 3)["evicted_dirs"], 0)  # idempotent
+
+    def test_version_order(self):
+        vs = ["Hoxton.SR12", "1.10", "1.0", "2.0.0-M1", "1.0-RC1", "Hoxton.SR8", "1.0.1", "2.0.0", "1.9",
+              "3.2.10.RELEASE", "3.2.1.RELEASE"]
+        self.assertEqual(sorted(vs, key=depcache.version_key),
+                         ["Hoxton.SR8", "Hoxton.SR12", "1.0-RC1", "1.0", "1.0.1", "1.9", "1.10", "2.0.0-M1", "2.0.0",
+                          "3.2.1.RELEASE", "3.2.10.RELEASE"])
+        self.assertEqual(depcache._vcmp("1.0", "1.0.0"), 0)
+
+    def test_versions_never_through_a_link(self):
+        rel = "org/w/lib/1.0/lib-1.0.jar"
+        for v in ("1.0", "2.0"):
+            r = f"org/w/lib/{v}/lib-{v}.jar"
+            put(self.card, r, v.encode()); self.publish(r, v.encode())
+        self.promote()
+        dest = depcache.maven_dir(self.data)
+        outside = self.root / "outside"; outside.mkdir(); (outside / "keep").write_text("k")
+        import shutil as _sh
+        _sh.rmtree(dest / "org/w/lib/1.0")
+        (dest / "org/w/lib/1.0").symlink_to(outside)
+        depcache.enforce_versions(self.data, 1)
+        self.assertTrue((outside / "keep").is_file())
+
     def test_mount_options(self):
         self.assertEqual(depcache.tail_option("/agent/env/m2", "/agent/depcache/m2"), "/agent/env/m2,/agent/depcache/m2")
         self.assertEqual(depcache.tail_option("/agent/env/m2", ""), "/agent/env/m2")
