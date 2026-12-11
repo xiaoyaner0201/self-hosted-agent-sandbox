@@ -334,20 +334,21 @@ class PnpmStore(unittest.TestCase):
             self.assertFalse(m.is_mutating("pnpm", ["install"]))
             self.assertTrue(m.is_mutating("pnpm", ["add", "-g", "x"]))
 
-    def _wrap(self, td, args, readonly=False):
+    def _wrap(self, td, args, readonly=False, tool="pnpm"):
         env_dir = pathlib.Path(td) / "env"
         env_dir.mkdir()
         if readonly:
             (env_dir / ".readonly").write_text("over quota\n")
         bindir = pathlib.Path(td) / "fakebin"
         bindir.mkdir()
-        (bindir / "pnpm").write_text("#!/bin/sh\necho \"store=$pnpm_config_store_dir held=$AGENT_ENV_HELD $*\"\n")
-        (bindir / "pnpm").chmod(0o755)
+        for t in ("pnpm", "npm"):
+            (bindir / t).write_text("#!/bin/sh\necho \"store=$pnpm_config_store_dir held=$AGENT_ENV_HELD $*\"\n")
+            (bindir / t).chmod(0o755)
         env = dict(os.environ, AGENT_ENV_DIR=str(env_dir), PATH=f"{bindir}:/usr/bin:/bin",
                    pnpm_config_store_dir=str(env_dir / "cache" / "pnpm-store"),
                    npm_config_store_dir=str(env_dir / "cache" / "pnpm-store"), AGENT_ENV_LOCK_WAIT="2")
         env.pop("AGENT_ENV_HELD", None)
-        return subprocess.run([sys.executable, str(TOOL), "wrap", "pnpm", "--", *args], env=env, capture_output=True,
+        return subprocess.run([sys.executable, str(TOOL), "wrap", tool, "--", *args], env=env, capture_output=True,
                               text=True, timeout=30), env_dir
 
     def test_install_takes_store_lease(self):
@@ -370,6 +371,14 @@ class PnpmStore(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("node-global", r.stdout)
             self.assertIn("pnpm-store", r.stdout)
+
+    def test_npm_global_takes_the_same_order(self):
+        # npm -g may run a postinstall that calls `pnpm install`: both paths hold store then prefix (no wait cycle)
+        with tempfile.TemporaryDirectory() as td:
+            r, _ = self._wrap(td, ["install", "-g", "x"], tool="npm")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            held = r.stdout.split("held=")[1].split()[0]
+            self.assertEqual(held.split(","), ["pnpm-store", "node-global"], r.stdout)
 
     def test_readonly_env_drops_store_and_never_locks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -447,6 +456,21 @@ class Helper(unittest.TestCase):
         f = self._call("finish", owner="agent:dev-a", card="c2-bbbb", card_ref="T-2", task="t2")
         self.assertNotIn("depcache", f)
         self.assertFalse((self.t / "_depcache" / "m2" / "org/x").exists())
+
+    def test_depcache_does_not_touch_the_env_quota(self):
+        # finish with depcache and no byte cap: the env volume is still measured against ITS quota (and pruned)
+        base = dict(owner="agent:dev-q", card="c5-eeee", card_ref="T-5", base_image="img:1", agent_env=True,
+                    depcache=True)
+        r = self._call("prepare", **base, quota_bytes=1000)
+        cache = self.t / "owners" / "agent" / "dev-q" / "env" / "cache" / "npm"
+        cache.mkdir(parents=True)
+        (cache / "big").write_bytes(b"x" * 5000)
+        f = self._call("finish", owner="agent:dev-q", card="c5-eeee", card_ref="T-5", task="t5", depcache=True,
+                       quota_bytes=1000)
+        self.assertTrue(f["ok"], f)
+        self.assertFalse((cache / "big").exists())  # over the env quota: caches pruned
+        u = json.loads((self.t / "owners" / "agent" / "dev-q" / "env-state" / "usage.json").read_text())
+        self.assertEqual(u["quota"], 1000)
 
     def test_mirror_from_the_caller(self):
         os.environ.pop("SANDBOX_PKG_MAVEN_MIRROR_URL", None)

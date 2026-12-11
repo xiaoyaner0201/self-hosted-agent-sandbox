@@ -533,10 +533,10 @@ def op_finish(req: dict, payload: bytes) -> dict:
                     raise Bad("bad depcache_mirror")
                 # validated before any promotion. Versions are the eviction rule; the byte quota is an optional cap (0 = off)
                 keep = int(_num(req, "depcache_keep_versions", 3, 0, 1000))
-                quota = int(_num(req, "depcache_quota_bytes", 0, 0, 2**42))
+                dc_quota = int(_num(req, "depcache_quota_bytes", 0, 0, 2**42))  # not ``quota`` (the env volume's)
                 d = depcache.promote_maven(DATA_ROOT, cc / "m2", mirror=mirror or None, owner=o.key, run=card_ref)
                 v = depcache.enforce_versions(DATA_ROOT, keep)
-                q = depcache.enforce_quota(DATA_ROOT, quota)
+                q = depcache.enforce_quota(DATA_ROOT, dc_quota)
                 log("depcache_promote", **d, versions=v, quota=q)
                 done["depcache"] = {k: d.get(k) for k in ("downloaded", "promoted", "existed", "refused", "reason")}
             except Exception as exc:  # noqa: BLE001

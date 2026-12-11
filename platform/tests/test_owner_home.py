@@ -151,6 +151,19 @@ class Reset(unittest.TestCase):
         self.assertEqual((self.store / "a.md").read_text(), "skill")
         self.assertFalse((self.o / "env-state" / "resetting").exists())
 
+    def test_shared_usage_record_survives_home_only_and_is_voided_by_a_full_reset(self):
+        # over-quota record -> the next run would get shared/ read-only; a full reset empties shared/, so the record
+        # must go too (else the empty area stays read-only until some run finishes); a HOME-only reset keeps it
+        rec = json.dumps({"bytes": 6 * 2**30, "quota": 5 * 2**30, "t": 1.0})
+        (self.o / "env-state" / "shared-usage.json").write_text(rec)
+        rc, _ = agent_reset.reset("dev-a", False, "test", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                  home_only=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(agent_env.shared_mount_mode(self.o, 5 * 2**30)[0])
+        rc, _ = agent_reset.reset("dev-a", False, "test", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(agent_env.shared_mount_mode(self.o, 5 * 2**30), (False, ""))
+
     def test_full_reset_clears_home_too(self):
         rc, rec = agent_reset.reset("dev-a", False, "test", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
         self.assertEqual(rc, 0, rec)

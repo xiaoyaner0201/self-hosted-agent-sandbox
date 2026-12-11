@@ -372,6 +372,11 @@ def cmd_wrap(tool: str, args: list[str]) -> int:
             return run_locked("pnpm-store", [real] + args)
     if not writable or not is_mutating(base, args):
         os.execv(real, [real] + args)
+    if ALIASES.get(base, base) == "npm":
+        # npm -g shares the node-global prefix with pnpm -g; a package's postinstall may run `pnpm install`. Take the
+        # leases in the one order pnpm uses (store, then prefix) so the two can never wait on each other.
+        with held_or_acquired("pnpm-store"):
+            return run_locked(LOCK_OF[base], [real] + args)
     return run_locked(LOCK_OF[base], [real] + args)
 
 
