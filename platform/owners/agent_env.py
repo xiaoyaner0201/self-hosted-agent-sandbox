@@ -190,6 +190,10 @@ def sandbox_env(env_mount: str = "/agent/env", shared_mount: str = "/agent/share
         # measured, each ignores the other's name.
         "pnpm_config_store_dir": f"{e}/cache/pnpm-store",
         "npm_config_store_dir": f"{e}/cache/pnpm-store",
+        # yarn 1 keeps its cache in ~/.cache/yarn: with a persistent HOME that counts against HOME's small quota
+        # (front-end projects keep several GiB of it) and is pruned with HOME, i.e. downloaded again on every run.
+        # Under the env volume it is a local, rebuildable dependency cache like the others.
+        "YARN_CACHE_FOLDER": f"{e}/cache/yarn",
         "GOPATH": f"{e}/go",
         "GOMODCACHE": f"{e}/go/pkg/mod",
         "GOCACHE": f"{e}/cache/go-build",

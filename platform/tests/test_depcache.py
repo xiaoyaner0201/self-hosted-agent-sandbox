@@ -316,6 +316,7 @@ class PnpmStore(unittest.TestCase):
         e = agent_env.sandbox_env()
         self.assertEqual(e["pnpm_config_store_dir"], "/agent/env/cache/pnpm-store")  # pnpm 11
         self.assertEqual(e["npm_config_store_dir"], "/agent/env/cache/pnpm-store")   # pnpm 10
+        self.assertEqual(e["YARN_CACHE_FOLDER"], "/agent/env/cache/yarn")  # not ~/.cache/yarn in the small HOME
 
     def test_classifier(self):
         with tempfile.TemporaryDirectory() as td:
