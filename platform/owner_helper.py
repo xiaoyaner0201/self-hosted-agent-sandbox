@@ -283,9 +283,12 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         card_dir.mkdir(parents=True, exist_ok=True)
         (card_dir / "env-gate-passed").write_text(str(time.time()))
         if sstate is not None:
+            import secrets
+            reg_id = secrets.token_hex(8)
             (sstate / "cards").mkdir(exist_ok=True)
-            (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "host": HOST_ID,
+            (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "host": HOST_ID, "id": reg_id,
                                                               "data_root": str(DATA_ROOT)}))
+            (card_dir / "shared-registration").write_text(reg_id)  # finish withdraws exactly this one
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:
@@ -430,11 +433,12 @@ def op_finish(req: dict, payload: bytes) -> dict:
     t0 = time.time()
     done: dict = {}
     if _flag(req, "unregister_only"):
-        # the retry an "incomplete" finish asks for: only the shared registration, nothing of the run done again
-        left = _unregister_shared(o, card, log)
+        # the retry an "incomplete" finish asks for: only the shared registration it named, nothing of the run again
+        reg_id = _str(req, "registration_id", re.compile(r"^[0-9a-f]{16}$"))
+        left, why = _unregister_shared(o, odir, card, reg_id, log)
         if left:
-            return {"ok": False, "status": "incomplete", "shared_registration_left": left,
-                    "error": "the run's registration on the shared root could not be withdrawn"}
+            return {"ok": False, "status": "incomplete", "shared_registration_left": left, "registration_id": reg_id,
+                    "error": f"the run's registration on the shared root could not be withdrawn: {why}"}
         return {"ok": True, "unregistered": True}
 
     # 1. the card's extension log (sent by the scheduler, already redacted there; masked again here)
@@ -532,7 +536,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
             done["env_bytes"] = post.get("bytes")
             sdir = _shared_dir(o)
             home = (sdir if sdir is not None else odir) / agent_env.HOME_DIR
-            if home.is_dir() and not home.is_symlink():
+            if home.is_dir() and not home.is_symlink() and not (home / ".git").exists():
                 ph = agent_env.post_home(home, home_quota, odir, agent_env.home_generation(sdir))
                 log("agent_home_post", **ph)
                 done["home_bytes"] = ph.get("bytes")
@@ -561,9 +565,13 @@ def op_finish(req: dict, payload: bytes) -> dict:
     # withdraw this run's registration on the shared root (a few tries: the shared filesystem may blink). If it stays,
     # say so: the caller retries just that ({"op": "finish", ..., "unregister_only": true}; the rest of finish is not
     # done again), or this host's gc retires it once it is past its ttl.
-    left = _unregister_shared(o, card, log)
+    try:
+        reg_id = (odir / "cards" / card / "shared-registration").read_text().strip()
+    except OSError:
+        reg_id = ""  # this run never registered on a shared root
+    left, why = _unregister_shared(o, odir, card, reg_id, log) if reg_id else ("", "")
     if left:
-        done["shared_registration_left"] = left
+        done.update(shared_registration_left=left, registration_id=reg_id, unregister_error=why)
     shutil.rmtree(odir / "cards" / card, ignore_errors=True)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
@@ -573,23 +581,45 @@ def op_finish(req: dict, payload: bytes) -> dict:
     return {"ok": True, **done}
 
 
-def _unregister_shared(o: owner_mod.Owner, card: str, log) -> str:
-    """Remove the run's registration on the shared root (3 tries); the path left behind, or "" when gone."""
+def _unregister_shared(o: owner_mod.Owner, odir: pathlib.Path, card: str, reg_id: str, log) -> tuple[str, str]:
+    """Withdraw registration ``reg_id`` of run ``card`` on the shared root: (path left behind, why) or ("", "") when
+    it is confirmed gone. Under both gate locks (prepare's order) and only when it is still that registration: a
+    later prepare of the same card has its own id and is kept. "Gone" needs the shared cards/ directory to be there:
+    a shared mount that is down (an empty mount point) or a linked component is never taken for "nothing to do"."""
+    import contextlib
+    import fcntl
     try:
         sdir = _shared_dir(o)
-    except Bad:
-        return ""
-    if sdir is None or sdir.is_symlink() or (sdir / agent_env_state_dir()).is_symlink():
-        return ""
-    reg = sdir / agent_env_state_dir() / "cards" / card
+    except Bad as exc:
+        return str(o.key), f"shared owner dir not usable: {exc}"
+    if sdir is None:
+        return "", ""
+    st = sdir / agent_env_state_dir()
+    reg = st / "cards" / card
+    if sdir.is_symlink() or st.is_symlink() or (st / "cards").is_symlink() or not (st / "cards").is_dir():
+        return str(reg), "the shared state directory is missing or a link (is the shared filesystem mounted?)"
+    why = ""
     for i in range(3):
         try:
-            reg.unlink(missing_ok=True)
-            return ""
-        except OSError as exc:
-            log("shared_card_unregister_error", attempt=i + 1, error=str(exc)[:200])
+            with contextlib.ExitStack() as stack:
+                for lock_path in (odir / "env-state" / "gate.lock", st / "gate.lock"):
+                    lfd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+                    fcntl.flock(stack.enter_context(os.fdopen(lfd, "a")), fcntl.LOCK_EX)
+                try:
+                    fd = os.open(reg, os.O_RDONLY | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    return "", ""
+                with os.fdopen(fd) as fh:
+                    cur = json.loads(fh.read() or "{}")
+                if cur.get("id") != reg_id:
+                    return "", ""  # replaced by a later prepare of the same card: that one stays
+                reg.unlink()
+                return "", ""
+        except (OSError, ValueError) as exc:
+            why = str(exc)[:200]
+            log("shared_card_unregister_error", attempt=i + 1, error=why)
             time.sleep(0.5 * (i + 1))
-    return str(reg)
+    return str(reg), why
 
 
 def agent_env_state_dir() -> str:

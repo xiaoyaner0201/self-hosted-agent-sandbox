@@ -535,7 +535,10 @@ def post_home(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | N
     rec = {"bytes": used, "quota": quota_bytes, "t": time.time()}
     if generation is not None:
         rec["gen"] = generation
-    _home_usage_file(home, state_root).write_text(json.dumps(rec))
+    f = _home_usage_file(home, state_root)
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(rec))
+    os.replace(tmp, f)  # a reader sees the previous record or this one, never a half-written file
     res["next_readonly"] = bool(quota_bytes and used > quota_bytes)
     return res
 
