@@ -302,7 +302,7 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
                 agent_env.write_readonly_marker(home, h_ro, h_reason)
                 out.update(home=str(home), home_readonly=h_ro, home_readonly_reason=h_reason)
                 if sdir is not None:  # caches stay on this host, mounted over the same paths inside HOME
-                    out["home_caches"] = agent_env.home_cache_dirs(odir)
+                    out["home_caches"] = agent_env.home_cache_dirs(odir, home)
             else:
                 log("owner_home_link", note="home/ is a link: this run gets a per-run HOME")
 

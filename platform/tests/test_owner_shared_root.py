@@ -76,6 +76,24 @@ class SharedRoot(unittest.TestCase):
         self.assertTrue(agent_env.home_mount_mode(h, 10, self.o)[0])
         self.assertFalse(agent_env.home_mount_mode(h, 10)[0])  # without the local state root: no reading
 
+    def test_mount_points_in_shared_home_exist_before_the_mount(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        caches = agent_env.home_cache_dirs(self.o, h)
+        self.assertEqual(set(caches), set(agent_env.HOME_CACHE_DIRS))
+        for rel in agent_env.HOME_CACHE_DIRS:
+            self.assertTrue((h / rel).is_dir(), rel)
+        self.assertTrue((h / ".local" / "share").is_dir())  # a tool can still create ~/.local/share/<tool>
+        # a link planted at a mount point (or above it) is never followed: that entry is left out
+        victim = self.t / "victim"
+        victim.mkdir()
+        h2 = agent_env.ensure_home(self.local / "owners" / "agent" / "dev-b",
+                                   agent_env.shared_owner_dir(self.shared, "owners/agent/dev-b"))
+        os.symlink(victim, h2 / ".cache")
+        caches2 = agent_env.home_cache_dirs(self.local / "owners" / "agent" / "dev-b", h2)
+        self.assertNotIn(".cache", caches2)
+        self.assertIn(".npm", caches2)
+        self.assertEqual(list(victim.iterdir()), [])
+
     def test_planted_cache_link_left_out(self):
         root = self.o / agent_env.HOME_CACHE_LOCAL
         root.mkdir()

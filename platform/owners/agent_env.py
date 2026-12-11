@@ -288,18 +288,37 @@ def ensure_home(owner_root: pathlib.Path, shared_root: pathlib.Path | None = Non
 HOME_CACHE_LOCAL = "home-cache"
 
 
-def home_cache_dirs(owner_root: pathlib.Path) -> dict[str, str]:
+def home_cache_dirs(owner_root: pathlib.Path, home: pathlib.Path | None = None) -> dict[str, str]:
     """{path inside HOME: host dir} for every HOME_CACHE_DIRS entry, created on this host and owned by the sandbox uid
-    (a kubelet DirectoryOrCreate would make them root-owned). Entries whose host dir is a planted link are left out."""
+    (a kubelet DirectoryOrCreate would make them root-owned). Entries whose host dir is a planted link are left out.
+
+    ``home``: the shared HOME the caches are mounted into. Their mount points (and the directories above them, e.g.
+    ``.local/share`` for ``.local/share/pnpm/store``) are created there too, owned by the sandbox uid: otherwise the
+    container runtime creates them as root 0755 and a tool can no longer write e.g. ``~/.local/share/<tool>``. An
+    entry whose path inside HOME runs through a link is left out (never mkdir/chown through it)."""
     root = owner_root / HOME_CACHE_LOCAL
     if _mkdir_owned(root) is None:
         return {}
     out = {}
     for rel in HOME_CACHE_DIRS:
+        if home is not None and not _mount_point_owned(home, rel):
+            continue
         d = root / rel.replace("/", "__")
         if _mkdir_owned(d) is not None:
             out[rel] = str(d)
     return out
+
+
+def _mount_point_owned(home: pathlib.Path, rel: str) -> bool:
+    """mkdir + chown every component of home/rel (never through a link); False when one is a link or not a directory."""
+    cur = home
+    for part in pathlib.PurePosixPath(rel).parts:
+        cur = cur / part
+        if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+            return False
+        if _mkdir_owned(cur) is None:
+            return False
+    return True
 
 
 def ensure_shared(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> pathlib.Path | None:
