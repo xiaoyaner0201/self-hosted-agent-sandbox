@@ -568,14 +568,17 @@ class HelperPrepare(unittest.TestCase):
             return real_unlink(p, *a, **kw)
         with mock.patch.object(pathlib.Path, "unlink", failing_unlink), mock.patch.object(oh.time, "sleep"):
             fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
-                                "task": "t1"}, b"")
+                                "task": "t1"}, b'{"event": "done"}\n')
         self.assertFalse(fin["ok"])
         self.assertEqual(fin["status"], "incomplete")
         self.assertEqual(fin["shared_registration_left"], str(reg))
+        ext = data / "owners" / "agent" / "dev-a" / "logs" / "ext.jsonl"
+        n = len(ext.read_text().splitlines()) if ext.exists() else 0
         fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
-                            "task": "t1"}, b"")  # the retry succeeds
+                            "task": "t1", "unregister_only": True}, b"")  # the retry: only the registration
         self.assertTrue(fin["ok"], fin)
         self.assertFalse(reg.exists())
+        self.assertEqual(len(ext.read_text().splitlines()) if ext.exists() else 0, n)  # nothing appended again
 
     def test_gc_never_walks_a_linked_owner_state(self):
         t = pathlib.Path(tempfile.mkdtemp())
