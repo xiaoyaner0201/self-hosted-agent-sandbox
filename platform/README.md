@@ -29,13 +29,13 @@ Everything an owner (`owner=<kind>:<id>`, e.g. `agent:dev1`, `temporal:nightly-b
 | module | what |
 |---|---|
 | `owner.py` | owner keys, directory layout, Pod label `<SANDBOX_LABEL_PREFIX>owner=<kind>.<id>` |
-| `agent_env.py` | persistent environment volume + shared area: guard against shadowing image commands, quota and read-only mode, post-run audit and prune, snapshot schedule, Maven/Gradle settings pointing at the dependency cache, `./gradlew` hook (`wrapper_hook/`) |
+| `agent_env.py` | persistent environment volume + shared area + optional persistent HOME (`home/`, own quota, caches pruned first, same snapshot): guard against shadowing image commands, quota and read-only mode, post-run audit and prune, snapshot schedule, Maven/Gradle settings pointing at the dependency cache, `./gradlew` hook (`wrapper_hook/`) |
 | `sys_image.py` | per-owner system packages: package list (audit trail), layer on the current image or rebuild from the base, pointer + rollback; merge of per-run Maven/Gradle caches into the owner's read-only tails |
 | `cold_store.py` | restic per owner to any S3-compatible store |
 | `owner_git.py` | per-owner git store: one repository of named units per owner and store, single-unit commits (`prepare` and `ensure_repo_locked` hold the per-owner flock, so first runs started together do not race `git init`), sweep of changes that bypassed the commit path, freeze, cross-sandbox O_EXCL lock. What a unit is (name rule, index file, frontmatter keys, growth cap, sub-directories, commit tag, author domain) is the caller's `Layout`, passed in or registered in `SANDBOX_STORE_LAYOUTS` |
 | `link_sweep.py` | after each run: remove the symlinks in the owner dir that lead out of it (relative `..` escapes, absolute targets outside the owner and outside the caller's keep prefixes, `..` through a link); fd-relative walk, never follows, re-checks before unlink, one audit line per sweep. Deny mode for directories that also hold user files (a reused work tree): only links into the caller's denied roots go. Also run after a cold-store restore (`restore_snapshot(link_root=...)`) |
 | `owner_slots.py` | per-owner concurrency: at most N runs of one owner hold a sandbox at once; more runs wait before anything is created (flock'ed slot files under the owner dir, freed by the kernel when a holder dies). Limit spec: an int or `{"<id>": n, "*": n}` |
-| `agent_reset.py` | operator CLI: reset env/shared (keeps git stores), `store-rollback` / `store-freeze` / `store-unfreeze`, `sys-image show/rollback/rebuild`, `sys-pkg remove` |
+| `agent_reset.py` | operator CLI: reset env/shared/home (keeps git stores; `--home-only` clears just the HOME), `store-rollback` / `store-freeze` / `store-unfreeze`, `sys-image show/rollback/rebuild`, `sys-pkg remove` |
 | `owner_migrate.py` | one-off move of legacy `<data>/<id>` directories into the owner layout |
 | `agent_env_tool/`, `sys_tool/` | the in-sandbox halves (`agent-env` with package-manager shims, `agent-sys-apply`, a dpkg wrapper), copied into sandbox images |
 

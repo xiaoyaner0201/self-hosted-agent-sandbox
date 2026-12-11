@@ -1,5 +1,26 @@
 # Changelog
 
+## platform 0.3.0 / SDK 0.5.0rc5 — persistent per-owner HOME
+
+An owner can keep its sandbox HOME across runs, shared live by its concurrent runs, so tools that keep configuration
+and login state under `$HOME` (`~/.config/*`, `~/.local/share/*`, `~/.gitconfig`) set up once per owner instead of
+once per run. Opt-in per call; without it HOME stays a per-run emptyDir.
+
+- `owners/agent_env.py`: `home/` next to `env/` and `shared/` (`ensure_home`, never through a planted link); own quota
+  (`home_mount_mode`, usage recorded in `env-state/home-usage.json`, outside `home/`); `post_home` prunes only
+  rebuildable caches (`HOME_CACHE_DIRS`: `.cache`, `.npm`, yarn/pnpm stores), login state stays; `snapshot_dirs` /
+  `snapshot_excludes` put `home/` into the same environment snapshot as `env/` + `shared/`.
+- `owner_helper.py`: `prepare` with `home=true` (+ `home_quota_bytes`) returns `home`, `home_readonly`; `finish`
+  records its usage and snapshots it with the environment. `sys_helper fixown` covers `home/`.
+- `owners/agent_reset.py`: `reset` clears `home/` too; `reset <owner> --home-only` snapshots and clears just the HOME
+  (the fix for a broken dotfile or tool config a run left behind). Same busy and snapshot refusals.
+- `agent-env repo-config`: the registry client files carry the run's key, so they now go to the sandbox's own
+  `/tmp/.sandbox-repo/` (0600) and `~/.m2/settings.xml` / `~/.npmrc` become links to them (same link text in every
+  sandbox, each resolving to its own file; dangling after the run, tools then use their defaults). A user's own file
+  or link is still never replaced.
+- SDK: `agent_sandbox_push_gitconfig` (default true, unchanged). A caller whose HOME is a shared persistent directory
+  sets it false: otherwise every claim would `rm -f ~/.gitconfig` under the other runs.
+
 ## Unreleased (SDK)
 
 - Fix (Python 3.10): a pull-back with deletions but no changed files failed with

@@ -4,4 +4,4 @@ from .spec import AdmissionTimeout, Mount, SandboxSpec
 
 __all__ = ["AdmissionTimeout", "Allocation", "Mount", "PullBackError", "Queued", "ReleaseError", "Sandbox",
            "SandboxSpec", "__version__"]
-__version__ = "0.5.0rc4"
+__version__ = "0.5.0rc5"

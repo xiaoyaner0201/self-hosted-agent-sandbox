@@ -27,8 +27,10 @@ Usage:
   agent-env use jdk <N>                 print `export JAVA_HOME=... PATH=...` for this shell only (eval "$(...)")
   agent-env info                        layout, usage, held locks
   agent-env repo-config                 sandbox start: install the platform's private-registry client config
-                                        ($SANDBOX_REPO_DIR: Maven settings, npm config; key = this run's key) as
-                                        ~/.m2/settings.xml and ~/.npmrc unless the user has their own
+                                        ($SANDBOX_REPO_DIR: Maven settings, npm config; key = this run's key) into
+                                        this sandbox's own /tmp/.sandbox-repo/ and link ~/.m2/settings.xml and
+                                        ~/.npmrc to it, unless the user has their own (HOME may be shared by
+                                        concurrent runs and kept across runs: the key must never land in it)
 """
 from __future__ import annotations
 
@@ -692,18 +694,38 @@ def info() -> int:
 
 
 REPO_USER_PATHS = {"settings.xml": ".m2/settings.xml", "npmrc": ".npmrc"}
+# Where this sandbox keeps its own copy (the files carry this run's key). /tmp is per sandbox; HOME may be one
+# directory shared by every concurrent run of the owner and kept across runs, so HOME only gets a link here: the same
+# link text resolves to each sandbox's own file, and to nothing once the run is gone (tools then use their defaults).
+REPO_RUN_DIR = "/tmp/.sandbox-repo"
 
 
-def install_repo_config(src_dir: str, home: str) -> list[str]:
-    """Copy the platform's registry client files into the user's config paths, never over an existing one (same rule
-    as sandbox_platform/repo_proxy.install_user_config; this tool runs inside the sandbox without that package)."""
+def install_repo_config(src_dir: str, home: str, run_dir: str = REPO_RUN_DIR) -> list[str]:
+    """Copy the platform's registry client files into ``run_dir`` (0600) and link the user's config paths to them.
+    Never over the user's own file or link (an existing path that is not exactly our link is left alone)."""
     done = []
     for fn, rel in REPO_USER_PATHS.items():
         src, dst = os.path.join(src_dir, fn), os.path.join(home, rel)
-        if os.path.isfile(src) and not os.path.lexists(dst):
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(src, dst)
+        if not os.path.isfile(src):
+            continue
+        own = os.path.join(run_dir, fn)
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        tmp = own + f".{os.getpid()}.tmp"
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, own)
+        if os.path.islink(dst) and os.readlink(dst) == own:
+            done.append(rel)  # an earlier or concurrent run of this owner made the same link
+            continue
+        if os.path.lexists(dst):
+            continue  # the user's own settings win
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            os.symlink(own, dst)
             done.append(rel)
+        except FileExistsError:  # a concurrent run of the same owner linked it a moment ago
+            if os.path.islink(dst) and os.readlink(dst) == own:
+                done.append(rel)
     return done
 
 

@@ -203,6 +203,8 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     agent_env_on = _flag(req, "agent_env")
     sys_root = _flag(req, "sys_root")
     quota = int(_num(req, "quota_bytes", 20 * 2**30, 0, 2**42))
+    home_on = _flag(req, "home")
+    home_quota = int(_num(req, "home_quota_bytes", 2 * 2**30, 0, 2**40))
     guard_mode = req.get("guard", "quarantine")
     if guard_mode not in ("quarantine", "report"):
         raise Bad("bad guard")
@@ -270,6 +272,15 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         out["wrapper_hook"] = agent_env.install_wrapper_hook(str(cc))
         _chown_tree(cc)
         out["card_cache"] = str(cc)
+        # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)
+        if home_on:
+            home = agent_env.ensure_home(odir)
+            if home is not None:
+                h_ro, h_reason = agent_env.home_mount_mode(home, home_quota)
+                agent_env.write_readonly_marker(home, h_ro, h_reason)
+                out.update(home=str(home), home_readonly=h_ro, home_readonly_reason=h_reason)
+            else:
+                log("owner_home_link", note="home/ is a link: this run gets a per-run HOME")
 
     # system packages + the owner's own image
     image, info = base_image, {"source": "base"}
@@ -294,7 +305,8 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         image, info = sys_image.image_for_card(odir, base_image)
         out["rebuild_pending"] = sys_image.plan(odir, base_image)["action"] in ("layer", "full", "reset")
     out.update(image=image, image_info=info, secs=round(time.time() - t0, 2))
-    log("owner_prepare", **{k: v for k, v in out.items() if k in ("image", "secs", "env_readonly", "inline_build")})
+    log("owner_prepare", **{k: v for k, v in out.items() if k in ("image", "secs", "env_readonly", "home_readonly",
+                                                                    "inline_build")})
     return {"ok": True, **out}
 
 
@@ -351,6 +363,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
     quota = int(_num(req, "quota_bytes", 20 * 2**30, 0, 2**42))
     card_started = _num(req, "card_started", time.time(), 0, 4e9)
     snapshot_secs = int(_num(req, "env_snapshot_secs", 86400, 0, 10**7))
+    home_quota = int(_num(req, "home_quota_bytes", 2 * 2**30, 0, 2**40))
     redact = req.get("redact") or []
     if not isinstance(redact, list) or not all(isinstance(v, str) for v in redact) or len(redact) > 200:
         raise Bad("bad redact")
@@ -445,12 +458,17 @@ def op_finish(req: dict, payload: bytes) -> dict:
             post = agent_env.post_card(envp, card_started, quota)
             log("agent_env_post", **post)
             done["env_bytes"] = post.get("bytes")
+            home = odir / agent_env.HOME_DIR
+            if home.is_dir() and not home.is_symlink():
+                ph = agent_env.post_home(home, home_quota)
+                log("agent_home_post", **ph)
+                done["home_bytes"] = ph.get("bytes")
             cfg = _restic_cfg()
             if cfg and agent_env.snapshot_due(envp, snapshot_secs):
                 import cold_store
-                s = cold_store.snapshot_paths(cfg, who, [str(envp), str(odir / "shared")],
+                s = cold_store.snapshot_paths(cfg, who, agent_env.snapshot_dirs(odir),
                                               tags=["kind:agent-env", f"owner:{o.key}", f"card:{card_ref}"],
-                                              excludes=[str(envp / x) for x in agent_env.SNAPSHOT_EXCLUDES])
+                                              excludes=agent_env.snapshot_excludes(odir))
                 log("agent_env_snapshot", **s)
                 agent_env.mark_snapshot(envp)
         except Exception as exc:  # noqa: BLE001
@@ -600,7 +618,7 @@ OPS = {"prepare": op_prepare, "store-commit": op_store_commit, "sys-install": op
 
 def _privileged_part(req: dict) -> None:
     """The one step that needs root: after a card with root installs, chown back to the sandbox uid every entry of the
-    owner's env/ and shared/ (the host root helper's fixown, same code; never follows links). Nothing else runs as root."""
+    owner's env/, shared/ and home/ (the host root helper's fixown, same code; never follows links). Nothing else runs as root."""
     req.pop("_fixown", None)
     if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True:
         return
