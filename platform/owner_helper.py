@@ -429,6 +429,13 @@ def op_finish(req: dict, payload: bytes) -> dict:
     log = _log_to(odir, {"card": card_ref, "task": task, "agent": who})
     t0 = time.time()
     done: dict = {}
+    if _flag(req, "unregister_only"):
+        # the retry an "incomplete" finish asks for: only the shared registration, nothing of the run done again
+        left = _unregister_shared(o, card, log)
+        if left:
+            return {"ok": False, "status": "incomplete", "shared_registration_left": left,
+                    "error": "the run's registration on the shared root could not be withdrawn"}
+        return {"ok": True, "unregistered": True}
 
     # 1. the card's extension log (sent by the scheduler, already redacted there; masked again here)
     if payload:
@@ -551,16 +558,38 @@ def op_finish(req: dict, payload: bytes) -> dict:
         except Exception as exc:  # noqa: BLE001
             log("restic_snapshot_err", error=str(exc)[:300])
 
-    try:
-        sdir = _shared_dir(o)
-        if sdir is not None and not sdir.is_symlink():
-            (sdir / agent_env_state_dir() / "cards" / card).unlink(missing_ok=True)
-    except (OSError, Bad) as exc:
-        log("shared_card_unregister_error", error=str(exc)[:200])
+    # withdraw this run's registration on the shared root (a few tries: the shared filesystem may blink). If it stays,
+    # say so: the caller retries just that ({"op": "finish", ..., "unregister_only": true}; the rest of finish is not
+    # done again), or this host's gc retires it once it is past its ttl.
+    left = _unregister_shared(o, card, log)
+    if left:
+        done["shared_registration_left"] = left
     shutil.rmtree(odir / "cards" / card, ignore_errors=True)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
+    if left:
+        return {"ok": False, "status": "incomplete", "error": "the run's registration on the shared root could not "
+                "be withdrawn; retry with unregister_only (gc retires it after its ttl)", **done}
     return {"ok": True, **done}
+
+
+def _unregister_shared(o: owner_mod.Owner, card: str, log) -> str:
+    """Remove the run's registration on the shared root (3 tries); the path left behind, or "" when gone."""
+    try:
+        sdir = _shared_dir(o)
+    except Bad:
+        return ""
+    if sdir is None or sdir.is_symlink() or (sdir / agent_env_state_dir()).is_symlink():
+        return ""
+    reg = sdir / agent_env_state_dir() / "cards" / card
+    for i in range(3):
+        try:
+            reg.unlink(missing_ok=True)
+            return ""
+        except OSError as exc:
+            log("shared_card_unregister_error", attempt=i + 1, error=str(exc)[:200])
+            time.sleep(0.5 * (i + 1))
+    return str(reg)
 
 
 def agent_env_state_dir() -> str:
@@ -742,7 +771,8 @@ def _privileged_part(req: dict) -> None:
     """The one step that needs root: after a card with root installs, chown back to the sandbox uid every entry of the
     owner's env/, shared/ and home/ (the host root helper's fixown, same code; never follows links). Nothing else runs as root."""
     req.pop("_fixown", None)
-    if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True:
+    if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True \
+            or req.get("unregister_only") is True:  # that retry only withdraws a registration
         return
     import sys_helper
     sys_helper.AGENT_DATA, sys_helper.UID = str(DATA_ROOT), UID

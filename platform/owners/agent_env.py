@@ -240,8 +240,8 @@ def ensure_dirs(agent_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     env, shared = agent_root / "env", agent_root / "shared"
     for d in (env, shared, env / ".locks", env / ".log", env / "bin", env / "m2", env / "gradle-ro",
               agent_root / "m2-tail", agent_root / "gradle-tail"):
-        if d.is_symlink():
-            continue  # guard_scan quarantines it; never mkdir/chown through a planted link
+        if _linked_component(agent_root, str(d.relative_to(agent_root))) is not None:
+            continue  # d or a directory above it (e.g. env/) is a planted link: never mkdir/chown through it
         d.mkdir(parents=True, exist_ok=True)
         try:
             os.chown(d, UID, GID, follow_symlinks=False)
@@ -447,9 +447,10 @@ def _open_dir_nofollow(base: pathlib.Path, parts: tuple[str, ...]) -> int | None
     return fd
 
 
-def _remove_tree_at(parent_fd: int, name: str) -> int:
+def _remove_tree_at(parent_fd: int, name: str, keep_top: bool = False) -> int:
     """Remove parent_fd/name and everything below it, by directory descriptors only (never through a link, even one
-    swapped in meanwhile: a link met anywhere is unlinked, not followed). Returns the bytes of the files removed."""
+    swapped in meanwhile: a link met anywhere is unlinked, not followed). Returns the bytes of the files removed.
+    ``keep_top``: empty the directory but keep it (a bind-mount source a running sandbox may still use)."""
     freed = 0
     try:
         st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -476,20 +477,21 @@ def _remove_tree_at(parent_fd: int, name: str) -> int:
                     os.rmdir(d, dir_fd=dfd)
             except OSError:
                 pass
-    try:
-        os.rmdir(name, dir_fd=parent_fd)
-    except OSError:
-        pass
+    if not keep_top:
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except OSError:
+            pass
     return freed
 
 
-def _prune_rel(base: pathlib.Path, rel: str) -> int:
+def _prune_rel(base: pathlib.Path, rel: str, keep_top: bool = False) -> int:
     parts = pathlib.PurePosixPath(rel).parts
     fd = _open_dir_nofollow(base, parts[:-1])
     if fd is None:
         return 0
     try:
-        return _remove_tree_at(fd, parts[-1])
+        return _remove_tree_at(fd, parts[-1], keep_top)
     finally:
         os.close(fd)
 
@@ -505,7 +507,8 @@ def prune_home_caches(home: pathlib.Path, cache_root: pathlib.Path | None = None
             freed += _prune_rel(home, rel)
     if cache_root is not None and not cache_root.is_symlink() and cache_root.is_dir():
         for rel in HOME_CACHE_DIRS:
-            freed += _prune_rel(cache_root, rel.replace("/", "__"))
+            # the directory itself is a bind-mount source of the owner's running sandboxes: emptied, never removed
+            freed += _prune_rel(cache_root, rel.replace("/", "__"), keep_top=True)
     return freed
 
 
@@ -684,8 +687,11 @@ def write_readonly_marker(env: pathlib.Path, readonly: bool, reason: str) -> Non
                 os.replace(tmp, ".readonly", src_dir_fd=fd, dst_dir_fd=fd)
             except OSError:
                 try:  # the directory is not writable: update an existing regular marker in place (never a link)
-                    wfd = os.open(".readonly", os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=fd)
+                    wfd = os.open(".readonly", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                     with os.fdopen(wfd, "w") as f:
+                        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                            raise OSError("not a regular file")  # e.g. a FIFO a run planted: never block on it
+                        f.truncate(0)
                         f.write(reason + "\n")
                 except OSError:
                     pass
