@@ -424,14 +424,14 @@ def op_bundle(req: dict) -> dict:
 
 
 def op_fixown(req: dict) -> dict:
-    """Ownership back to the sandbox uid under the owner's env/ and shared/. Walks by directory file descriptors
+    """Ownership back to the sandbox uid under the owner's env/, shared/ and home/. Walks by directory file descriptors
     (os.fwalk, never into a link) and changes each entry relative to its directory's descriptor without following it,
     so a directory swapped for a link while this runs (another run of the same owner) is never walked through."""
     base = owner_dir(req)
     if base is None:
         return {"ok": False, "error": "bad owner"}
     fixed, seen = [], 0
-    for sub in ("env", "shared"):
+    for sub in ("env", "shared", "home"):
         top = os.path.join(base, sub)
         if os.path.islink(top) or not os.path.isdir(top):
             continue

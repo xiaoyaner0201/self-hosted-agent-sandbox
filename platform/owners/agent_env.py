@@ -8,9 +8,17 @@ Layout on the node disk (all under <agent-data>/<agent>/):
   env-state/  scheduler-only (never mounted): usage, last snapshot time, quarantined files. Kept outside env/ so a
               card cannot forge its own quota reading.
 
-/home/agent stays an emptyDir per card: dotfiles (.bashrc, .profile, .gitconfig, .npmrc) never persist, so a card
-cannot plant shell startup code for the next one. What persists are binaries on PATH; ``guard_scan`` runs before every
-sandbox starts and quarantines persistent executables that shadow protected image commands (git, sh, node, ...).
+  home/     optional (``ensure_home``, the caller decides): the sandbox user's HOME, shared rw by every sandbox of
+              this owner and kept across runs, so tools that keep their configuration and login state under $HOME
+              (~/.config/*, ~/.local/share/*, ~/.gitconfig, ...) set up once per owner. Its own quota and read-only
+              mode (``home_mount_mode``), rebuildable caches pruned first (``HOME_CACHE_DIRS``), same snapshot as
+              env/ + shared/. Without it HOME is a per-run emptyDir as before. A run must keep its own short-lived
+              files (anything holding a per-run credential) out of a shared HOME: in /tmp, linked from HOME if a tool
+              insists on the HOME path (``agent-env repo-config`` does this for the registry client files).
+
+What persists in env/ are binaries on PATH; ``guard_scan`` runs before every sandbox starts and quarantines persistent
+executables that shadow protected image commands (git, sh, node, ...). A persistent HOME can carry shell startup files
+(.bashrc, .profile) into later runs; a caller that runs commands non-interactively (``bash -c``) never reads them.
 
 Everything here runs in the scheduler (root in the Runtime container, before / after the pod), never in the sandbox.
 """
@@ -240,6 +248,87 @@ def ensure_dirs(agent_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
             pass
     state_dir(env)
     return env, shared
+
+
+HOME_DIR = "home"
+# Rebuildable trees in a persistent HOME (package-manager caches and logs): pruned first when over quota, never
+# snapshotted. Login state and configuration (~/.config, ~/.local/share, dotfiles) are kept.
+HOME_CACHE_DIRS = (".cache", ".npm", ".yarn/cache", ".pnpm-store", ".local/share/pnpm/store")
+HOME_QUOTA_DEFAULT = 2 * 2**30
+
+
+def ensure_home(owner_root: pathlib.Path) -> pathlib.Path | None:
+    """The owner's persistent HOME (created, owned by the sandbox uid); None when a link was planted in its place
+    (never mkdir/chown through it: ``link_sweep`` removes it after the run, the caller falls back to a per-run HOME)."""
+    h = owner_root / HOME_DIR
+    if h.is_symlink():
+        return None
+    h.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chown(h, UID, GID, follow_symlinks=False)
+    except OSError:
+        pass
+    return h
+
+
+def _home_usage_file(home: pathlib.Path) -> pathlib.Path:
+    d = home.parent / "env-state"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "home-usage.json"
+
+
+def home_mount_mode(home: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
+    """(readonly, reason) for the next sandbox, from the usage the last finisher recorded (outside home/, so a run
+    cannot forge it). The reason is also written into home/.readonly by ``write_readonly_marker``."""
+    try:
+        u = json.loads(_home_usage_file(home).read_text())
+    except (OSError, ValueError):
+        u = {}
+    if quota_bytes and u.get("bytes", 0) > quota_bytes:
+        return True, (f"HOME is {u['bytes'] / 2**30:.1f} GiB, over its {quota_bytes / 2**30:.1f} GiB quota after "
+                      f"pruning caches; mounted read-only. Ask the owner to clear it or raise the quota.")
+    return False, ""
+
+
+def prune_home_caches(home: pathlib.Path) -> int:
+    freed = 0
+    for rel in HOME_CACHE_DIRS:
+        if _linked_component(home, rel) is not None:
+            continue
+        p = home / rel
+        if p.is_dir():
+            freed += du_bytes(p)
+            make_dirs_writable(p)
+            shutil.rmtree(p, ignore_errors=True)
+    return freed
+
+
+def post_home(home: pathlib.Path, quota_bytes: int) -> dict:
+    """After the run: measure HOME, prune its caches if over quota, record usage for the next ``home_mount_mode``."""
+    used = du_bytes(home)
+    res: dict = {"bytes": used}
+    if quota_bytes and used > quota_bytes:
+        res["pruned_bytes"] = prune_home_caches(home)
+        used = du_bytes(home)
+        res["bytes_after_prune"] = used
+    _home_usage_file(home).write_text(json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()}))
+    res["next_readonly"] = bool(quota_bytes and used > quota_bytes)
+    return res
+
+
+def snapshot_excludes(owner_root: pathlib.Path) -> list[str]:
+    """Absolute exclude paths for a snapshot of env/ (+ home/): caches and run-local state."""
+    env, home = owner_root / "env", owner_root / HOME_DIR
+    return [str(env / x) for x in SNAPSHOT_EXCLUDES] + [str(home / x) for x in HOME_CACHE_DIRS]
+
+
+def snapshot_dirs(owner_root: pathlib.Path) -> list[str]:
+    """What the owner's environment snapshot covers: env/, shared/ and home/ when it exists (never a link)."""
+    out = [str(owner_root / "env"), str(owner_root / "shared")]
+    h = owner_root / HOME_DIR
+    if h.is_dir() and not h.is_symlink():
+        out.append(str(h))
+    return out
 
 
 def _resolves_to_image(p: pathlib.Path, env: pathlib.Path, image_prefixes: tuple[str, ...] = IMAGE_PREFIXES) -> bool:

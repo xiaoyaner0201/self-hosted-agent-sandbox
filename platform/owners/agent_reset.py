@@ -6,12 +6,13 @@ Run where the owner data root is mounted (the scheduler container, or through th
 ``<kind>:<id>`` (e.g. ``temporal:ci-build``); data lives in <data>/owners/<kind>/<id>/ (an Agent not migrated yet:
 <data>/<agent>/).
 
-  agent_reset.py reset <owner> [--dry-run] [--by <who>] [--reason <text>]
+  agent_reset.py reset <owner> [--home-only] [--dry-run] [--by <who>] [--reason <text>]
       1. mark <owner>/env-state/resetting (new runs of this owner wait in the launcher until it is gone)
       2. refuse if a sandbox Pod of this owner is still running or a run dir is in flight (--force ignores dirs only)
-      3. restic forensic snapshot of env/ + shared/ (everything except .locks; tag kind:agent-env-reset)
-      4. empty env/ and shared/ (the directories stay, owned by the sandbox uid); usage/snapshot state reset,
-         quarantine kept for forensics
+      3. restic forensic snapshot of what is cleared (everything except .locks; tag kind:agent-env-reset)
+      4. empty env/, shared/ and home/ (the directories stay, owned by the sandbox uid); usage/snapshot state reset,
+         quarantine kept for forensics. --home-only: only home/ (the persistent HOME: a broken dotfile or tool
+         config one run left behind), env/ and shared/ untouched
       5. verify every git store of the owner (any sub-directory with a .git) kept its HEAD and file hashes
       Every run (dry or not) appends one JSON line to <data>/_audit/agent-reset.jsonl and <owner>/env-state/reset.jsonl.
 
@@ -120,11 +121,11 @@ def _store_fingerprint(repo: pathlib.Path) -> dict:
 
 
 def _stores_of(owner_root: pathlib.Path) -> dict[str, pathlib.Path]:
-    """Every git store of the owner: a direct sub-directory holding a .git (env/ and shared/ never count)."""
+    """Every git store of the owner: a direct sub-directory holding a .git (env/, shared/ and home/ never count)."""
     if not owner_root.is_dir():
         return {}
     return {d.name: d for d in sorted(owner_root.iterdir())
-            if d.is_dir() and not d.is_symlink() and d.name not in ("env", "shared") and (d / ".git").exists()}
+            if d.is_dir() and not d.is_symlink() and d.name not in ("env", "shared", "home") and (d / ".git").exists()}
 
 
 def _fingerprints(owner_root: pathlib.Path) -> dict:
@@ -177,18 +178,24 @@ def _empty_dir(d: pathlib.Path) -> int:
 
 
 def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str | None = None,
-          pods_fn=running_pods, settle_secs: float = 3.0, force: bool = False) -> tuple[int, dict]:
+          pods_fn=running_pods, settle_secs: float = 3.0, force: bool = False,
+          home_only: bool = False) -> tuple[int, dict]:
     root = _data_root()
     who, agent_root = _owner_root(root, agent)
-    rec: dict = {"t": _now(), "op": "reset", "agent": agent, "dry_run": dry_run, "by": by, "reason": reason}
+    rec: dict = {"t": _now(), "op": "reset-home" if home_only else "reset", "agent": agent, "dry_run": dry_run,
+                 "by": by, "reason": reason}
     if who is None or agent_root is None:
         rec.update(result="error", error="unknown agent")
         return 2, rec
     rec["owner"] = who.key
     is_agent = who.kind == owner_mod.AGENT
     env, shared = agent_root / "env", agent_root / "shared"
+    home = agent_root / agent_env.HOME_DIR
+    # never a planted link: the sweep removes it after the run; clearing through it would empty another directory
+    targets = {"home": home} if home_only else {"env": env, "shared": shared, "home": home}
+    targets = {n: d for n, d in targets.items() if d.is_dir() and not d.is_symlink()}
     state = agent_root / "env-state"
-    rec["before"] = {"env": _tree_stats(env), "shared": _tree_stats(shared)}
+    rec["before"] = {n: _tree_stats(d) for n, d in targets.items()}
     rec["keep"] = {n: str(p) for n, p in _stores_of(agent_root).items()}
     fp_before = _fingerprints(agent_root)
     rec["stores_before"] = fp_before
@@ -200,9 +207,9 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
         except Exception as exc:  # noqa: BLE001
             rec["running_pods_error"] = str(exc)[:200]
         rec["plan"] = [f"mark {state / RESET_MARKER}", "refuse if pods running",
-                       f"restic snapshot {env} {shared} tag kind:agent-env-reset" if cfg_path else
-                       "NO restic config: real run would refuse",
-                       f"empty {env} and {shared}", "keep stores", "audit log"]
+                       f"restic snapshot {' '.join(str(d) for d in targets.values())} tag kind:agent-env-reset"
+                       if cfg_path else "NO restic config: real run would refuse",
+                       f"empty {' and '.join(str(d) for d in targets.values())}", "keep stores", "audit log"]
         rec["result"] = "dry_run"
         _audit(root, agent_root, rec)
         return 0, rec
@@ -220,13 +227,13 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
         return 3, rec
     try:
         return _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who,
-                             fp_before, pods_fn, settle_secs, force)
+                             fp_before, pods_fn, settle_secs, force, targets, home_only)
     finally:
         reset_lock.close()
 
 
 def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who, fp_before,
-                  pods_fn, settle_secs, force):
+                  pods_fn, settle_secs, force, targets, home_only):
     marker = state / RESET_MARKER
     # Publish the marker under the gate lock owner_helper.prepare takes for its check + card registration:
     # after this, a prepare either registered its card before (seen below as in flight) or sees the marker.
@@ -254,7 +261,7 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
         cfg = json.loads(pathlib.Path(cfg_path).read_text())
         t0 = time.time()
         try:
-            snap = cold_store.snapshot_paths(cfg, who.id if is_agent else who.key, [str(env), str(shared)],
+            snap = cold_store.snapshot_paths(cfg, who.id if is_agent else who.key, [str(d) for d in targets.values()],
                                              tags=["kind:agent-env-reset", f"owner:{who.key}", "forensic"]
                                              + ([f"agent:{who.id}"] if is_agent else []),
                                              excludes=[str(env / ".locks")])
@@ -269,12 +276,13 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
         rec["snapshot"] = {"id": snap["snapshot_id"], "secs": round(time.time() - t0, 1),
                            "data_added": snap.get("data_added"), "tag": "kind:agent-env-reset"}
 
-        removed = {"env": _empty_dir(env), "shared": _empty_dir(shared)}
-        for name in ("usage.json", "snapshot.json"):
+        removed = {n: _empty_dir(d) for n, d in targets.items()}
+        for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
             (state / name).unlink(missing_ok=True)
-        agent_env.ensure_dirs(agent_root)  # recreate env/.locks .log bin with the sandbox uid
+        if not home_only:
+            agent_env.ensure_dirs(agent_root)  # recreate env/.locks .log bin with the sandbox uid
         rec["removed_top_entries"] = removed
-        rec["after"] = {"env": _tree_stats(env), "shared": _tree_stats(shared)}
+        rec["after"] = {n: _tree_stats(d) for n, d in targets.items()}
         fp_after = _fingerprints(agent_root)
         rec["stores_after"] = fp_after
         if fp_after != fp_before:
@@ -516,6 +524,7 @@ def main(argv: list[str]) -> int:
     r = sub.add_parser("reset", help="snapshot then empty the owner's env + shared; keep its git stores")
     r.add_argument("agent")
     r.add_argument("--force", action="store_true", help="ignore leftover run dirs (never ignores running Pods)")
+    r.add_argument("--home-only", action="store_true", help="clear only the owner's persistent HOME (home/)")
     s = sub.add_parser("store-rollback", help="restore the units one run changed in a store to their pre-run version")
     s.add_argument("agent")
     s.add_argument("--card", required=True)
@@ -543,7 +552,7 @@ def main(argv: list[str]) -> int:
     if a.cmd in ("sys-image", "sys-pkg"):
         return sys_cmd(a)
     if a.cmd == "reset":
-        rc, rec = reset(a.agent, a.dry_run, a.by, a.reason, force=a.force)
+        rc, rec = reset(a.agent, a.dry_run, a.by, a.reason, force=a.force, home_only=a.home_only)
     elif a.cmd in ("store-freeze", "store-unfreeze"):
         rc, rec = store_freeze(a.agent, a.cmd == "store-freeze", a.dry_run, a.by, a.reason, store=a.store)
     else:
