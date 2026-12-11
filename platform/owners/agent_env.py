@@ -646,13 +646,30 @@ def mount_mode(env: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
 
 
 def write_readonly_marker(env: pathlib.Path, readonly: bool, reason: str) -> None:
-    m = env / ".readonly"
-    if m.is_symlink():
-        m.unlink()
-    if readonly:
-        m.write_text(reason + "\n")
-    elif m.exists():
-        m.unlink()
+    """<dir>/.readonly with the reason, or removed. The directory may be a HOME other running sandboxes write into, so
+    the marker is written relative to a descriptor of the directory (opened without following a link) and created
+    under a fresh name, then renamed over: a link planted at .readonly is replaced, never written through."""
+    fd = _open_dir_nofollow(env, ())
+    if fd is None:
+        return
+    try:
+        if readonly:
+            tmp = f".readonly.{os.getpid()}.tmp"
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+            with os.fdopen(wfd, "w") as f:
+                f.write(reason + "\n")
+            os.replace(tmp, ".readonly", src_dir_fd=fd, dst_dir_fd=fd)
+        else:
+            try:
+                os.unlink(".readonly", dir_fd=fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(fd)
 
 
 def audit_changes(env: pathlib.Path, since: float, limit: int = 200) -> dict:

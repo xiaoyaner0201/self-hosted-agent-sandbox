@@ -31,6 +31,9 @@ JuiceFS), so the owner can run on any host and still see them; everything rebuil
 - The links `agent-env repo-config` plants in HOME (`/tmp/.sandbox-repo/settings.xml`, `/tmp/.sandbox-repo/npmrc`)
   are kept by the end-of-run link sweep (exact targets only).
 - SDK: `node_selector` key prefixes are validated label by label (Kubernetes DNS subdomain rules).
+- `.readonly` markers are written by descriptor (created under a fresh name, renamed over), never through a link a
+  running sandbox planted. `reset` picks what to clear only after the gate, so a HOME created by a run admitted just
+  before the marker is cleared too. `agent-env repo-config` on a read-only HOME leaves the links out instead of failing.
 - Not for env volumes, dependency caches, git stores or run directories: on a network filesystem whose every metadata
   write is a database round trip they are orders of magnitude slower (measured: 10k small files 0.5 s -> ~28 min,
   `git clone` of 9.6k files 1.5 s -> ~28 min).

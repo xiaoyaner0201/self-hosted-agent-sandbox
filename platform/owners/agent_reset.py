@@ -207,8 +207,8 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
         _audit(root, agent_root, rec)
         return 3, rec
     # never a planted link: the sweep removes it after the run; clearing through it would empty another directory
-    targets = {"home": home} if home_only else {"env": env, "shared": shared, "home": home}
-    targets = {n: d for n, d in targets.items() if d.is_dir() and not d.is_symlink()}
+    all_targets = {"home": home} if home_only else {"env": env, "shared": shared, "home": home}
+    targets = {n: d for n, d in all_targets.items() if d.is_dir() and not d.is_symlink()}
     state = agent_root / "env-state"
     rec["before"] = {n: _tree_stats(d) for n, d in targets.items()}
     rec["keep"] = {n: str(p) for n, p in _stores_of(agent_root).items()}
@@ -264,7 +264,7 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
             return 3, rec
     try:
         return _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who,
-                             fp_before, pods_fn, settle_secs, force, targets, home_only, sdir, sstate)
+                             fp_before, pods_fn, settle_secs, force, all_targets, home_only, sdir, sstate)
     finally:
         if shared_lock is not None:
             shared_lock.close()
@@ -272,7 +272,7 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
 
 
 def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who, fp_before,
-                  pods_fn, settle_secs, force, targets, home_only, sdir=None, sstate=None):
+                  pods_fn, settle_secs, force, all_targets, home_only, sdir=None, sstate=None):
     marker = state / RESET_MARKER
     markers = [marker]
     # Publish the marker under the gate lock owner_helper.prepare takes for its check + card registration:
@@ -302,6 +302,9 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
             rec.update(result="refused", error="sandbox running or card in flight", running_pods=pods)
             _audit(root, agent_root, rec)
             return 3, rec
+        # choose again now that no run can be admitted: a run admitted before the marker may have created HOME
+        targets = {n: d for n, d in all_targets.items() if d.is_dir() and not d.is_symlink()}
+        rec["before"] = {n: _tree_stats(d) for n, d in targets.items()}
         if not targets:  # nothing there to clear (e.g. HOME never created, or a planted link the sweep removes)
             rec.update(result="ok", removed_top_entries={}, note="nothing to clear")
             _audit(root, agent_root, rec)
