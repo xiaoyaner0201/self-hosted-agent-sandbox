@@ -419,7 +419,8 @@ class HelperPrepare(unittest.TestCase):
                              "agent_env": True, "home": True}, b"")
         self.assertTrue(out["ok"], out)
         st = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards"
-        (st / "c2-other").write_text(json.dumps({"t": 0, "data_root": "/another/host"}))
+        # another host with the very same data-root path: still not this host's to retire
+        (st / "c2-other").write_text(json.dumps({"t": 0, "host": "another-host", "data_root": str(data)}))
         old = time.time() - 7 * 3600
         for f in st.iterdir():
             os.utime(f, (old, old))
