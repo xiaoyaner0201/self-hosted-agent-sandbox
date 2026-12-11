@@ -24,7 +24,8 @@ Each call writes one line to state/stats.jsonl: files the run downloaded (fewer 
 shared tail), promoted, refused by reason, layer size. Quota: oldest-admitted version directories are evicted first
 (reads inside gVisor do not update atime on the host, so "least recently used" is not observable here).
 
-Everything here runs in the scheduler (root on the sandbox host), never in a sandbox. Standard library only.
+Everything here runs in the scheduler (same-host finisher, or the owner helper after it dropped to the sandbox uid),
+never in a sandbox. Standard library only.
 """
 from __future__ import annotations
 
