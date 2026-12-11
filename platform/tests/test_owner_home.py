@@ -131,8 +131,9 @@ class Reset(unittest.TestCase):
         self.cfg.write_text("{}")
         self.snaps: list[list[str]] = []
         self._real = cold_store.snapshot_paths
-        cold_store.snapshot_paths = lambda cfg, who, paths, **kw: (self.snaps.append(list(paths)),
-                                                                   {"ok": True, "snapshot_id": "s1"})[1]
+        cold_store.snapshot_paths = lambda cfg, who, paths, **kw: (
+            self.snaps.append(list(paths)),
+            {"ok": True, "snapshot_id": "s1"} if paths else {"ok": False, "reason": "no_paths"})[1]
 
     def tearDown(self):
         cold_store.snapshot_paths = self._real
@@ -167,6 +168,54 @@ class Reset(unittest.TestCase):
                                     settle_secs=0, home_only=True)
         self.assertEqual(rc, 4)
         self.assertTrue((self.o / "home" / ".gitconfig").exists())
+
+    def test_home_created_while_the_reset_waits_is_cleared(self):
+        import shutil
+        shutil.rmtree(self.o / "home")
+
+        def pods(_a):  # a run admitted just before the marker creates HOME, then ends
+            agent_env.ensure_home(self.o)
+            (self.o / "home" / ".gitconfig").write_text("[late")
+            return []
+        rc, rec = agent_reset.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=pods, settle_secs=0,
+                                    home_only=True)
+        self.assertEqual(rc, 0, rec)
+        self.assertEqual(list((self.o / "home").iterdir()), [])
+
+    def test_readonly_marker_never_written_through_a_link(self):
+        h = agent_env.ensure_home(self.o)
+        victim = self.t / "victim.txt"
+        victim.write_text("keep")
+        os.symlink(victim, h / ".readonly")
+        agent_env.write_readonly_marker(h, True, "over quota")
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertFalse((h / ".readonly").is_symlink())
+        self.assertIn("over quota", (h / ".readonly").read_text())
+        agent_env.write_readonly_marker(h, False, "")
+        self.assertFalse((h / ".readonly").exists())
+
+    def test_home_store_appearing_behind_the_gate_is_refused(self):
+        def pods(_a):  # a run admitted before the marker lays out a store named home
+            (self.o / "home" / ".git").mkdir()
+            return []
+        for force in (False, True):
+            rc, rec = agent_reset.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=pods, settle_secs=0,
+                                        home_only=True, force=force)
+            self.assertEqual(rc, 3, rec)
+            self.assertTrue((self.o / "home" / ".gitconfig").is_file())
+            import shutil
+            shutil.rmtree(self.o / "home" / ".git")
+
+    def test_legacy_home_store_is_never_cleared(self):
+        import shutil
+        shutil.rmtree(self.o / "home")
+        (self.o / "home" / ".git").mkdir(parents=True)
+        (self.o / "home" / "unit.md").write_text("store")
+        for home_only in (True, False):
+            rc, rec = agent_reset.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                        home_only=home_only)
+            self.assertEqual(rc, 3, rec)
+            self.assertTrue((self.o / "home" / "unit.md").is_file())
 
     def test_never_clears_through_a_link(self):
         victim = self.t / "victim"
@@ -261,6 +310,22 @@ class RepoConfig(unittest.TestCase):
                 p = pathlib.Path(root, f)
                 if not p.is_symlink():
                     self.assertNotIn("K1", p.read_text())
+
+    def test_readonly_home_without_links_does_not_fail(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        run = self.t / "run-ro"
+        os.chmod(self.home, 0o555)  # HOME mounted read-only (over quota)
+        try:
+            done = self.mod.install_repo_config(str(self.src), str(self.home), str(run))
+        finally:
+            os.chmod(self.home, 0o755)
+        self.assertEqual(done, [])
+        self.assertTrue((run / "npmrc").is_file())  # the run's own copy is still there
+
+    def test_platform_links_match_the_sweep_keep_list(self):
+        targets = {os.path.join(self.mod.REPO_RUN_DIR, fn) for fn in self.mod.REPO_USER_PATHS}
+        self.assertEqual(targets, set(agent_env.PLATFORM_LINK_TARGETS))
 
     def test_second_run_same_link_text_and_user_file_wins(self):
         run = self.t / "run"

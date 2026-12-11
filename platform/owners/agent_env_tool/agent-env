@@ -719,13 +719,15 @@ def install_repo_config(src_dir: str, home: str, run_dir: str = REPO_RUN_DIR) ->
             continue
         if os.path.lexists(dst):
             continue  # the user's own settings win
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
         try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.symlink(own, dst)
             done.append(rel)
         except FileExistsError:  # a concurrent run of the same owner linked it a moment ago
             if os.path.islink(dst) and os.readlink(dst) == own:
                 done.append(rel)
+        except OSError:  # e.g. HOME mounted read-only (over its quota): the tool falls back to its defaults
+            continue
     return done
 
 

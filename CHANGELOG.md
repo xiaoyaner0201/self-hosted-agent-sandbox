@@ -1,5 +1,43 @@
 # Changelog
 
+## platform 0.4.0 / SDK 0.5.0rc6 — shared data root, Pod placement
+
+An owner's HOME and shared area can live on a filesystem every sandbox host mounts (a network filesystem such as
+JuiceFS), so the owner can run on any host and still see them; everything rebuildable stays on the host's own disk.
+
+- `owner_helper.py`: `OWNER_SHARED_DATA_ROOT` (unset = unchanged). `prepare` then answers `home` and `shared` under
+  `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for every `HOME_CACHE_DIRS`
+  entry, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. The caller mounts them over the
+  same paths inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no variable to redirect).
+  `finish` measures the shared HOME; its usage record stays in the local `env-state/`.
+- `owners/agent_env.py`: `ensure_home(owner_root, shared_root=None)`, `ensure_shared`, `home_cache_dirs`,
+  `shared_owner_dir`; `home_mount_mode` / `post_home` take the local state root. Never through a planted link.
+- `owners/agent_reset.py`: with `OWNER_SHARED_DATA_ROOT` set, `reset` / `--home-only` clear the shared HOME and
+  shared area.
+- SDK `SandboxSpec.node_selector` / `tolerations`: rendered verbatim into the Pod (validated label syntax, known
+  toleration keys only). Which node is the caller's decision; the SDK has no placement policy.
+- Several hosts, one owner: a reset on any host and a prepare on any other are serialized through
+  `<shared root>/owners/<kind>/<id>/.owner-state/` (never mounted into a sandbox): the reset marker and gate lock are
+  published there too, `prepare` registers its run there, and `reset` refuses while a run admitted on any host is in
+  flight. A reset of the shared HOME bumps its generation, so a usage record another host made before it is ignored.
+- With a shared root, the environment snapshot takes HOME and the shared area from the shared root (env/ stays local),
+  `sys_helper fixown` repairs them there, and the end-of-run link sweep covers the shared owner directory too.
+- The host-local HOME caches count towards the HOME quota and are pruned with it. Pruning removes by directory
+  descriptors opened without following links, so a cache path swapped for a link by a running sandbox is never
+  followed (also for the local HOME).
+- `reset` uses the owner's canonical `owners/<kind>/<id>` on the shared root also for an Agent still in the legacy
+  local layout; it succeeds without a snapshot when there is nothing to clear; it refuses to clear a `home/` holding a
+  git store, and `prepare` with `home` refuses a store named `home`.
+- The links `agent-env repo-config` plants in HOME (`/tmp/.sandbox-repo/settings.xml`, `/tmp/.sandbox-repo/npmrc`)
+  are kept by the end-of-run link sweep (exact targets only).
+- SDK: `node_selector` key prefixes are validated label by label (Kubernetes DNS subdomain rules).
+- `.readonly` markers are written by descriptor (created under a fresh name, renamed over), never through a link a
+  running sandbox planted. `reset` picks what to clear only after the gate, so a HOME created by a run admitted just
+  before the marker is cleared too. `agent-env repo-config` on a read-only HOME leaves the links out instead of failing.
+- Not for env volumes, dependency caches, git stores or run directories: on a network filesystem whose every metadata
+  write is a database round trip they are orders of magnitude slower (measured: 10k small files 0.5 s -> ~28 min,
+  `git clone` of 9.6k files 1.5 s -> ~28 min).
+
 ## platform 0.3.0 / SDK 0.5.0rc5 — persistent per-owner HOME
 
 An owner can keep its sandbox HOME across runs, shared live by its concurrent runs, so tools that keep configuration

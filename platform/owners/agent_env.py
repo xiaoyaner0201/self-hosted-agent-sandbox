@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import time
 
@@ -255,34 +256,171 @@ HOME_DIR = "home"
 # snapshotted. Login state and configuration (~/.config, ~/.local/share, dotfiles) are kept.
 HOME_CACHE_DIRS = (".cache", ".npm", ".yarn/cache", ".pnpm-store", ".local/share/pnpm/store")
 HOME_QUOTA_DEFAULT = 2 * 2**30
+# Links the platform itself plants in a persistent HOME (``agent-env repo-config``: ~/.m2/settings.xml, ~/.npmrc ->
+# the sandbox's own /tmp copy). Exact targets, kept by the end-of-run link sweep; any other link out of the owner
+# directory is still removed. Must match REPO_RUN_DIR / REPO_USER_PATHS in agent_env_tool/agent-env.
+PLATFORM_LINK_TARGETS = ("/tmp/.sandbox-repo/settings.xml", "/tmp/.sandbox-repo/npmrc")
 
 
-def ensure_home(owner_root: pathlib.Path) -> pathlib.Path | None:
-    """The owner's persistent HOME (created, owned by the sandbox uid); None when a link was planted in its place
-    (never mkdir/chown through it: ``link_sweep`` removes it after the run, the caller falls back to a per-run HOME)."""
-    h = owner_root / HOME_DIR
-    if h.is_symlink():
+def _mkdir_owned(d: pathlib.Path) -> pathlib.Path | None:
+    """mkdir -p + chown to the sandbox uid; None when d (or a component below its parent) is a planted link."""
+    if d.is_symlink():
         return None
-    h.mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
     try:
-        os.chown(h, UID, GID, follow_symlinks=False)
+        os.chown(d, UID, GID, follow_symlinks=False)
     except OSError:
         pass
-    return h
+    return d
 
 
-def _home_usage_file(home: pathlib.Path) -> pathlib.Path:
-    d = home.parent / "env-state"
+def ensure_home(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> pathlib.Path | None:
+    """The owner's persistent HOME (created, owned by the sandbox uid); None when a link was planted in its place
+    (never mkdir/chown through it: ``link_sweep`` removes it after the run, the caller falls back to a per-run HOME).
+
+    ``shared_root`` (0.4.0): the owner's directory on a filesystem every sandbox host mounts (e.g. a JuiceFS volume);
+    HOME then lives there instead of next to env/ on this host's disk, so a run on another host sees it. Its
+    rebuildable caches never go there: see :func:`home_cache_dirs`."""
+    base = shared_root if shared_root is not None else owner_root
+    if base.is_symlink():
+        return None
+    return _mkdir_owned(base / HOME_DIR)
+
+
+# Local caches under a shared HOME: one directory per HOME_CACHE_DIRS entry on this host's disk, mounted over the same
+# path inside HOME (a bind sub-mount, not an environment variable: many tools write ~/.cache/<tool> with no variable to
+# redirect them). Rebuildable, so another host simply starts empty.
+HOME_CACHE_LOCAL = "home-cache"
+
+
+def home_cache_dirs(owner_root: pathlib.Path, home: pathlib.Path | None = None) -> dict[str, str]:
+    """{path inside HOME: host dir} for every HOME_CACHE_DIRS entry, created on this host and owned by the sandbox uid
+    (a kubelet DirectoryOrCreate would make them root-owned). Entries whose host dir is a planted link are left out.
+
+    ``home``: the shared HOME the caches are mounted into. Their mount points (and the directories above them, e.g.
+    ``.local/share`` for ``.local/share/pnpm/store``) are created there too, owned by the sandbox uid: otherwise the
+    container runtime creates them as root 0755 and a tool can no longer write e.g. ``~/.local/share/<tool>``. An
+    entry whose path inside HOME runs through a link is left out (never mkdir/chown through it)."""
+    root = owner_root / HOME_CACHE_LOCAL
+    if _mkdir_owned(root) is None:
+        return {}
+    out = {}
+    for rel in HOME_CACHE_DIRS:
+        if home is not None and not _mount_point_owned(home, rel):
+            continue
+        d = root / rel.replace("/", "__")
+        try:
+            if _mkdir_owned(d) is not None:
+                out[rel] = str(d)
+        except OSError:
+            continue
+    return out
+
+
+def _mount_point_owned(home: pathlib.Path, rel: str) -> bool:
+    """mkdir + chown every component of home/rel, each relative to the descriptor of the one above it, opened without
+    following a link (HOME is shared with running sandboxes: a component may be swapped for a link at any moment).
+    False when one is a link or not a directory, or cannot be created (e.g. a run left ~/.local 0555): that cache is
+    then simply not mounted and prepare goes on."""
+    fd = _open_dir_nofollow(home, ())
+    if fd is None:
+        return False
+    try:
+        for part in pathlib.PurePosixPath(rel).parts:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            except OSError:
+                return False
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                return False
+            os.close(fd)
+            fd = nfd
+            try:
+                os.fchown(fd, UID, GID)
+            except OSError:
+                pass
+        return True
+    finally:
+        os.close(fd)
+
+
+def ensure_shared(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> pathlib.Path | None:
+    """The owner's shared area: next to env/ (default) or under ``shared_root`` (0.4.0). None for a planted link."""
+    if shared_root is None:
+        return owner_root / "shared"
+    if shared_root.is_symlink():
+        return None
+    _mkdir_owned(shared_root)
+    return _mkdir_owned(shared_root / "shared")
+
+
+def shared_owner_dir(shared_data_root: str | os.PathLike, owner_rel: str) -> pathlib.Path:
+    """<shared data root>/<owner's path relative to its local data root> (same owners/<kind>/<id> layout)."""
+    rel = pathlib.PurePosixPath(owner_rel)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ValueError(f"bad owner path {owner_rel!r}")
+    return pathlib.Path(shared_data_root) / rel
+
+
+# State of the owner on the shared root that no sandbox mounts (only home/ and shared/ are mounted): the cross-host
+# reset gate, the cards in flight on any host, and the HOME generation.
+SHARED_STATE_DIR = ".owner-state"
+
+
+def shared_state(shared_owner: pathlib.Path) -> pathlib.Path | None:
+    """<shared owner dir>/.owner-state (created); None when a link was planted there."""
+    if shared_owner.is_symlink():
+        return None
+    d = shared_owner / SHARED_STATE_DIR
+    if d.is_symlink():
+        return None
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def home_generation(shared_owner: pathlib.Path | None) -> str | None:
+    """The shared HOME's generation (changed by every reset of it); None without a shared root."""
+    if shared_owner is None:
+        return None
+    try:
+        return (shared_owner / SHARED_STATE_DIR / "home-gen").read_text().strip()
+    except OSError:
+        return ""
+
+
+def bump_home_generation(shared_owner: pathlib.Path) -> str:
+    st = shared_state(shared_owner)
+    if st is None:
+        raise OSError("the shared owner state is a link")
+    gen = f"{time.time():.6f}-{os.getpid()}"
+    tmp = st / f"home-gen.{os.getpid()}.tmp"
+    tmp.write_text(gen)
+    os.replace(tmp, st / "home-gen")
+    return gen
+
+
+def _home_usage_file(home: pathlib.Path, state_root: pathlib.Path | None = None) -> pathlib.Path:
+    d = (state_root if state_root is not None else home.parent) / "env-state"
     d.mkdir(parents=True, exist_ok=True)
     return d / "home-usage.json"
 
 
-def home_mount_mode(home: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
+def home_mount_mode(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | None = None,
+                    generation: str | None = None) -> tuple[bool, str]:
     """(readonly, reason) for the next sandbox, from the usage the last finisher recorded (outside home/, so a run
-    cannot forge it). The reason is also written into home/.readonly by ``write_readonly_marker``."""
+    cannot forge it). The reason is also written into home/.readonly by ``write_readonly_marker``.
+
+    ``generation`` (shared HOME): a record made before the HOME's last reset (possibly on another host) is stale and
+    ignored."""
     try:
-        u = json.loads(_home_usage_file(home).read_text())
+        u = json.loads(_home_usage_file(home, state_root).read_text())
     except (OSError, ValueError):
+        u = {}
+    if generation is not None and u.get("gen", "") != generation:
         u = {}
     if quota_bytes and u.get("bytes", 0) > quota_bytes:
         return True, (f"HOME is {u['bytes'] / 2**30:.1f} GiB, over its {quota_bytes / 2**30:.1f} GiB quota after "
@@ -290,44 +428,136 @@ def home_mount_mode(home: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
     return False, ""
 
 
-def prune_home_caches(home: pathlib.Path) -> int:
+def _open_dir_nofollow(base: pathlib.Path, parts: tuple[str, ...]) -> int | None:
+    """fd of base/parts..., every component opened relative to the previous one without following a link;
+    None when one is a link, missing or not a directory."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(base, flags)
+    except OSError:
+        return None
+    for part in parts:
+        try:
+            nfd = os.open(part, flags, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = nfd
+    return fd
+
+
+def _remove_tree_at(parent_fd: int, name: str) -> int:
+    """Remove parent_fd/name and everything below it, by directory descriptors only (never through a link, even one
+    swapped in meanwhile: a link met anywhere is unlinked, not followed). Returns the bytes of the files removed."""
     freed = 0
-    for rel in HOME_CACHE_DIRS:
-        if _linked_component(home, rel) is not None:
-            continue
-        p = home / rel
-        if p.is_dir():
-            freed += du_bytes(p)
-            make_dirs_writable(p)
-            shutil.rmtree(p, ignore_errors=True)
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    for _root, dirs, files, dfd in os.fwalk(name, topdown=False, follow_symlinks=False, dir_fd=parent_fd):
+        try:
+            os.fchmod(dfd, os.fstat(dfd).st_mode | 0o300)  # go/pkg/mod style read-only directories
+        except OSError:
+            pass
+        for f in files:
+            try:
+                freed += os.stat(f, dir_fd=dfd, follow_symlinks=False).st_size
+                os.unlink(f, dir_fd=dfd)
+            except OSError:
+                pass
+        for d in dirs:
+            try:
+                if stat.S_ISLNK(os.stat(d, dir_fd=dfd, follow_symlinks=False).st_mode):
+                    os.unlink(d, dir_fd=dfd)
+                else:
+                    os.rmdir(d, dir_fd=dfd)
+            except OSError:
+                pass
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except OSError:
+        pass
     return freed
 
 
-def post_home(home: pathlib.Path, quota_bytes: int) -> dict:
-    """After the run: measure HOME, prune its caches if over quota, record usage for the next ``home_mount_mode``."""
-    used = du_bytes(home)
+def _prune_rel(base: pathlib.Path, rel: str) -> int:
+    parts = pathlib.PurePosixPath(rel).parts
+    fd = _open_dir_nofollow(base, parts[:-1])
+    if fd is None:
+        return 0
+    try:
+        return _remove_tree_at(fd, parts[-1])
+    finally:
+        os.close(fd)
+
+
+def prune_home_caches(home: pathlib.Path, cache_root: pathlib.Path | None = None) -> int:
+    """Remove the rebuildable caches of a HOME (and, with ``cache_root``, the host-local cache dirs mounted over them,
+    see :func:`home_cache_dirs`). HOME is shared by the owner's running sandboxes, so a component may be swapped for a
+    link at any moment: everything is resolved and removed relative to directory descriptors opened without following
+    links."""
+    freed = 0
+    for rel in HOME_CACHE_DIRS:
+        if _linked_component(home, rel) is None:
+            freed += _prune_rel(home, rel)
+    if cache_root is not None and not cache_root.is_symlink() and cache_root.is_dir():
+        for rel in HOME_CACHE_DIRS:
+            freed += _prune_rel(cache_root, rel.replace("/", "__"))
+    return freed
+
+
+def post_home(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | None = None,
+              generation: str | None = None) -> dict:
+    """After the run: measure HOME, prune its caches if over quota, record usage for the next ``home_mount_mode``.
+
+    With ``state_root`` (shared HOME) the host-local caches under ``<state_root>/home-cache`` count towards the same
+    quota and are pruned with it; ``generation`` is recorded so a later reset of the shared HOME voids the record."""
+    cache_root = state_root / HOME_CACHE_LOCAL if state_root is not None else None
+
+    def measure() -> int:
+        n = du_bytes(home)
+        if cache_root is not None and cache_root.is_dir() and not cache_root.is_symlink():
+            n += du_bytes(cache_root)
+        return n
+
+    used = measure()
     res: dict = {"bytes": used}
     if quota_bytes and used > quota_bytes:
-        res["pruned_bytes"] = prune_home_caches(home)
-        used = du_bytes(home)
+        res["pruned_bytes"] = prune_home_caches(home, cache_root)
+        used = measure()
         res["bytes_after_prune"] = used
-    _home_usage_file(home).write_text(json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()}))
+    rec = {"bytes": used, "quota": quota_bytes, "t": time.time()}
+    if generation is not None:
+        rec["gen"] = generation
+    _home_usage_file(home, state_root).write_text(json.dumps(rec))
     res["next_readonly"] = bool(quota_bytes and used > quota_bytes)
     return res
 
 
-def snapshot_excludes(owner_root: pathlib.Path) -> list[str]:
-    """Absolute exclude paths for a snapshot of env/ (+ home/): caches and run-local state."""
-    env, home = owner_root / "env", owner_root / HOME_DIR
+def snapshot_excludes(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> list[str]:
+    """Absolute exclude paths for a snapshot of env/ (+ home/): caches and run-local state. ``shared_root``: the
+    owner's directory on the shared data root, where its HOME then lives."""
+    env, home = owner_root / "env", (shared_root if shared_root is not None else owner_root) / HOME_DIR
     return [str(env / x) for x in SNAPSHOT_EXCLUDES] + [str(home / x) for x in HOME_CACHE_DIRS]
 
 
-def snapshot_dirs(owner_root: pathlib.Path) -> list[str]:
-    """What the owner's environment snapshot covers: env/, shared/ and home/ when it exists (never a link)."""
-    out = [str(owner_root / "env"), str(owner_root / "shared")]
-    h = owner_root / HOME_DIR
-    if h.is_dir() and not h.is_symlink():
-        out.append(str(h))
+def snapshot_dirs(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> list[str]:
+    """What the owner's environment snapshot covers: env/, shared/ and home/ when it exists (never a link).
+    ``shared_root``: shared/ and home/ are taken from the owner's directory there (env/ stays on this host)."""
+    if shared_root is None:
+        out = [str(owner_root / "env"), str(owner_root / "shared")]
+        h = owner_root / HOME_DIR
+        if h.is_dir() and not h.is_symlink():
+            out.append(str(h))
+        return out
+    out = [str(owner_root / "env")]
+    if not shared_root.is_symlink():
+        for d in (shared_root / "shared", shared_root / HOME_DIR):
+            if d.is_dir() and not d.is_symlink():
+                out.append(str(d))
     return out
 
 
@@ -432,13 +662,40 @@ def mount_mode(env: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
 
 
 def write_readonly_marker(env: pathlib.Path, readonly: bool, reason: str) -> None:
-    m = env / ".readonly"
-    if m.is_symlink():
-        m.unlink()
-    if readonly:
-        m.write_text(reason + "\n")
-    elif m.exists():
-        m.unlink()
+    """<dir>/.readonly with the reason, or removed. The directory may be a HOME other running sandboxes write into, so
+    the marker is written relative to a descriptor of the directory (opened without following a link) and created
+    under a fresh name, then renamed over: a link planted at .readonly is replaced, never written through.
+    The marker only informs the run; it never decides the mount mode, so failing to write it (e.g. a directory left
+    0555) is not an error for the caller."""
+    fd = _open_dir_nofollow(env, ())
+    if fd is None:
+        return
+    try:
+        if readonly:
+            tmp = f".readonly.{os.getpid()}.tmp"
+            try:
+                try:
+                    os.unlink(tmp, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+                with os.fdopen(wfd, "w") as f:
+                    f.write(reason + "\n")
+                os.replace(tmp, ".readonly", src_dir_fd=fd, dst_dir_fd=fd)
+            except OSError:
+                try:  # the directory is not writable: update an existing regular marker in place (never a link)
+                    wfd = os.open(".readonly", os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=fd)
+                    with os.fdopen(wfd, "w") as f:
+                        f.write(reason + "\n")
+                except OSError:
+                    pass
+        else:
+            try:
+                os.unlink(".readonly", dir_fd=fd)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
 
 
 def audit_changes(env: pathlib.Path, since: float, limit: int = 200) -> dict:

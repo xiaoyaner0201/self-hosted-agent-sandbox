@@ -72,6 +72,10 @@ import owner as owner_mod  # noqa: E402
 DATA_ROOT = pathlib.Path(os.environ.get("OWNER_DATA_ROOT", "/srv/owner-data"))
 SYS_SOCK = os.environ.get("OWNER_SYS_HELPER", "")
 RESTIC_CONFIG = os.environ.get("OWNER_RESTIC_CONFIG", "")
+# 0.4.0: a data root every sandbox host mounts (e.g. a JuiceFS volume), as mounted here = its host path. When set, the
+# owner's HOME and shared area live under <OWNER_SHARED_DATA_ROOT>/owners/<kind>/<id>/ instead of next to env/; the
+# caches inside HOME stay on this host (home_caches in the prepare answer). Empty = everything on this host's disk.
+SHARED_DATA_ROOT = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
 PAYLOAD_MAX = int(os.environ.get("OWNER_PAYLOAD_MAX", str(8 * 2**20)))
 UID = 10000
 
@@ -166,6 +170,32 @@ def _owner_dir(o: owner_mod.Owner, create: bool) -> pathlib.Path:
     return d
 
 
+def _shared_dir(o: owner_mod.Owner) -> pathlib.Path | None:
+    """The owner's directory under OWNER_SHARED_DATA_ROOT (same owners/<kind>/<id> layout), or None when unset."""
+    if not SHARED_DATA_ROOT:
+        return None
+    import agent_env
+    d = agent_env.shared_owner_dir(SHARED_DATA_ROOT, str(o.dir("").relative_to("")))
+    real, root = os.path.realpath(d.parent), os.path.realpath(SHARED_DATA_ROOT)
+    if not (real + "/").startswith(root.rstrip("/") + "/"):
+        raise Bad("shared owner dir outside the shared data root")
+    return d
+
+
+def _shared_state(o: owner_mod.Owner) -> pathlib.Path | None:
+    """<shared owner dir>/.owner-state (the cross-host reset gate), created; None without a shared root."""
+    sdir = _shared_dir(o)
+    if sdir is None:
+        return None
+    import agent_env
+    if not sdir.is_symlink():
+        agent_env._mkdir_owned(sdir)
+    st = agent_env.shared_state(sdir)
+    if st is None:
+        raise Bad("the owner's shared state directory is a link")
+    return st
+
+
 def _chown_tree(root: pathlib.Path) -> None:
     for p in [root, *root.rglob("*")]:
         try:
@@ -199,6 +229,8 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     if req.get("_bad"):
         raise Bad(str(req["_bad"]))
     layouts = _layouts(req)
+    if _flag(req, "home") and any(lay.name == "home" for lay in layouts):
+        raise Bad("a store named home collides with the persistent HOME")
     base_image = _str(req, "base_image", IMAGE_RE)
     agent_env_on = _flag(req, "agent_env")
     sys_root = _flag(req, "sys_root")
@@ -216,27 +248,38 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     out: dict = {"owner": o.key, "owner_dir": str(odir)}
     t0 = time.time()
 
-    # the reset gate (agent_reset.py reset marks env-state/resetting while it empties env/ and shared/)
+    # the reset gate (agent_reset.py reset marks env-state/resetting while it empties env/ and shared/). With a shared
+    # data root a reset on another host empties the same HOME and shared area, so the gate is kept there as well:
+    # <shared owner>/.owner-state/ (never mounted into a sandbox) holds that marker, its lock and the cards in flight.
+    sstate = _shared_state(o) if agent_env_on else None
     marker = odir / "env-state" / "resetting"
+    markers = [marker] + ([sstate / "resetting"] if sstate is not None else [])
     waited = 0.0
-    while marker.exists() and waited < wait_reset:
+    while any(m.exists() for m in markers) and waited < wait_reset:
         time.sleep(2)
         waited += 2
     if waited:
         out["reset_wait_s"] = waited
-    # Check and card registration under the owner's gate lock; reset publishes its marker under the same lock,
+    # Check and card registration under the owner's gate lock(s); reset publishes its marker under the same lock,
     # so either reset sees this card in flight, or this prepare sees the marker. No interleaving admits both.
+    # Lock order: local, then shared (reset takes only one of them at a time).
+    import contextlib
     import fcntl
     (odir / "env-state").mkdir(parents=True, exist_ok=True)
-    with open(odir / "env-state" / "gate.lock", "a") as gate:
-        fcntl.flock(gate, fcntl.LOCK_EX)
-        if marker.exists():  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
+    with contextlib.ExitStack() as stack:
+        for lock_path in [odir / "env-state" / "gate.lock"] + ([sstate / "gate.lock"] if sstate is not None else []):
+            gate = stack.enter_context(open(lock_path, "a"))
+            fcntl.flock(gate, fcntl.LOCK_EX)
+        if any(m.exists() for m in markers):  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
             log("prepare_refused_resetting", waited=waited)
             return {"ok": False, "status": "resetting", "error": "owner environment reset in progress; retry later",
                     **out}
         card_dir = odir / "cards" / card
         card_dir.mkdir(parents=True, exist_ok=True)
         (card_dir / "env-gate-passed").write_text(str(time.time()))
+        if sstate is not None:
+            (sstate / "cards").mkdir(exist_ok=True)
+            (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "data_root": str(DATA_ROOT)}))
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:
@@ -252,6 +295,12 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     if agent_env_on:
         import agent_env
         env_dir, shared_dir = agent_env.ensure_dirs(odir)
+        sdir = _shared_dir(o)
+        if sdir is not None:
+            sh = agent_env.ensure_shared(odir, sdir)
+            if sh is None:
+                raise Bad("the owner's shared directory is a link")
+            shared_dir = sh
         guard = agent_env.guard_scan(env_dir, guard_mode, _names(req, "protect", NAME_RE), _names(req, "image_prefixes", PREFIX_RE))
         if guard["shadowing"]:
             log("agent_env_guard", **guard)
@@ -274,11 +323,13 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         out["card_cache"] = str(cc)
         # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)
         if home_on:
-            home = agent_env.ensure_home(odir)
+            home = agent_env.ensure_home(odir, sdir)
             if home is not None:
-                h_ro, h_reason = agent_env.home_mount_mode(home, home_quota)
+                h_ro, h_reason = agent_env.home_mount_mode(home, home_quota, odir, agent_env.home_generation(sdir))
                 agent_env.write_readonly_marker(home, h_ro, h_reason)
                 out.update(home=str(home), home_readonly=h_ro, home_readonly_reason=h_reason)
+                if sdir is not None:  # caches stay on this host, mounted over the same paths inside HOME
+                    out["home_caches"] = agent_env.home_cache_dirs(odir, home)
             else:
                 log("owner_home_link", note="home/ is a link: this run gets a per-run HOME")
 
@@ -443,10 +494,18 @@ def op_finish(req: dict, payload: bytes) -> dict:
     if req.get("link_sweep"):
         import link_sweep
         try:
-            sw = link_sweep.sweep(odir, _paths(req, "link_keep") + (str(odir), os.path.realpath(odir)),
+            import agent_env
+            keep = _paths(req, "link_keep") + agent_env.PLATFORM_LINK_TARGETS
+            sw = link_sweep.sweep(odir, keep + (str(odir), os.path.realpath(odir)),
                                   audit=odir / "env-state" / "link-sweep.jsonl", ref=card_ref)
             done["link_sweep"] = {k: v for k, v in sw.items() if k != "removed_entries"}
             log("link_sweep", **done["link_sweep"], sample=sw.get("removed_entries", [])[:5])
+            sdir = _shared_dir(o)
+            if sdir is not None and sdir.is_dir() and not sdir.is_symlink():  # HOME + shared area live there
+                ssw = link_sweep.sweep(sdir, keep + (str(sdir), os.path.realpath(sdir)),
+                                       audit=odir / "env-state" / "link-sweep.jsonl", ref=card_ref)
+                done["link_sweep_shared"] = {k: v for k, v in ssw.items() if k != "removed_entries"}
+                log("link_sweep_shared", **done["link_sweep_shared"], sample=ssw.get("removed_entries", [])[:5])
         except Exception as exc:  # noqa: BLE001
             log("link_sweep_error", error=str(exc)[:300])
 
@@ -458,17 +517,18 @@ def op_finish(req: dict, payload: bytes) -> dict:
             post = agent_env.post_card(envp, card_started, quota)
             log("agent_env_post", **post)
             done["env_bytes"] = post.get("bytes")
-            home = odir / agent_env.HOME_DIR
+            sdir = _shared_dir(o)
+            home = (sdir if sdir is not None else odir) / agent_env.HOME_DIR
             if home.is_dir() and not home.is_symlink():
-                ph = agent_env.post_home(home, home_quota)
+                ph = agent_env.post_home(home, home_quota, odir, agent_env.home_generation(sdir))
                 log("agent_home_post", **ph)
                 done["home_bytes"] = ph.get("bytes")
             cfg = _restic_cfg()
             if cfg and agent_env.snapshot_due(envp, snapshot_secs):
                 import cold_store
-                s = cold_store.snapshot_paths(cfg, who, agent_env.snapshot_dirs(odir),
+                s = cold_store.snapshot_paths(cfg, who, agent_env.snapshot_dirs(odir, sdir),
                                               tags=["kind:agent-env", f"owner:{o.key}", f"card:{card_ref}"],
-                                              excludes=agent_env.snapshot_excludes(odir))
+                                              excludes=agent_env.snapshot_excludes(odir, sdir))
                 log("agent_env_snapshot", **s)
                 agent_env.mark_snapshot(envp)
         except Exception as exc:  # noqa: BLE001
@@ -485,10 +545,21 @@ def op_finish(req: dict, payload: bytes) -> dict:
         except Exception as exc:  # noqa: BLE001
             log("restic_snapshot_err", error=str(exc)[:300])
 
+    try:
+        sdir = _shared_dir(o)
+        if sdir is not None and not sdir.is_symlink():
+            (sdir / agent_env_state_dir() / "cards" / card).unlink(missing_ok=True)
+    except (OSError, Bad) as exc:
+        log("shared_card_unregister_error", error=str(exc)[:200])
     shutil.rmtree(odir / "cards" / card, ignore_errors=True)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
     return {"ok": True, **done}
+
+
+def agent_env_state_dir() -> str:
+    import agent_env
+    return agent_env.SHARED_STATE_DIR
 
 
 def _restic_cfg() -> dict | None:
@@ -625,7 +696,8 @@ def _privileged_part(req: dict) -> None:
     import sys_helper
     sys_helper.AGENT_DATA, sys_helper.UID = str(DATA_ROOT), UID
     o = _owner(req)
-    res = sys_helper.op_fixown({"owner": o.key})
+    sdir = _shared_dir(o)  # realpath-checked against the shared root; HOME and shared area live there
+    res = sys_helper.op_fixown({"owner": o.key}, shared_base=str(sdir) if sdir is not None else None)
     req["_fixown"] = {k: v for k, v in res.items() if k != "paths"}
 
 
