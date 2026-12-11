@@ -684,6 +684,42 @@ class HelperPrepare(unittest.TestCase):
         self.assertTrue(fin["ok"], fin)
         self.assertFalse((st / "cards" / "c1-abcd").exists())
 
+    def test_registration_is_not_published_without_its_local_id(self):
+        t, data, shared, oh = self._two_hosts()
+        real_open = os.open
+
+        def no_space(p, *a, **kw):
+            if str(p).endswith("shared-registration"):
+                raise OSError(28, "No space left on device")
+            return real_open(p, *a, **kw)
+        with mock.patch.object(oh.os, "open", no_space):
+            out = oh.handle(json.dumps({"op": "prepare", "owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1",
+                                        "base_image": "img:1", "agent_env": True, "home": True}).encode())
+        self.assertFalse(out["ok"])
+        cards = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards"
+        self.assertFalse((cards / "c1-abcd").exists())
+
+    def test_unreadable_id_keeps_the_card_for_a_retry(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        idf = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd" / "shared-registration"
+        real_read = pathlib.Path.read_text
+
+        def eio(p, *a, **kw):
+            if p == idf:
+                raise OSError(5, "Input/output error")
+            return real_read(p, *a, **kw)
+        req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1", "task": "t1"}
+        with mock.patch.object(pathlib.Path, "read_text", eio):
+            fin = oh.op_finish(req, b"")
+        self.assertFalse(fin["ok"])
+        self.assertTrue(idf.exists())
+        fin = oh.op_finish(req, b"")  # the retry withdraws it
+        self.assertTrue(fin["ok"], fin)
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        self.assertFalse(reg.exists())
+
     def test_gc_never_walks_a_linked_owner_state(self):
         t = pathlib.Path(tempfile.mkdtemp())
         data, shared, outside = t / "data", t / "jfs", t / "outside"

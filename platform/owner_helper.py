@@ -285,10 +285,16 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         if sstate is not None:
             import secrets
             reg_id = secrets.token_hex(8)
+            # the local record first (fsync'd): a published registration always has its withdrawal id here
+            idf = card_dir / "shared-registration"
+            fd = os.open(idf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as f:
+                f.write(reg_id)
+                f.flush()
+                os.fsync(f.fileno())
             (sstate / "cards").mkdir(exist_ok=True)
             (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "host": HOST_ID, "id": reg_id,
                                                               "data_root": str(DATA_ROOT)}))
-            (card_dir / "shared-registration").write_text(reg_id)  # finish withdraws exactly this one
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:
@@ -565,10 +571,15 @@ def op_finish(req: dict, payload: bytes) -> dict:
     # withdraw this run's registration on the shared root (a few tries: the shared filesystem may blink). If it stays,
     # say so: the caller retries just that ({"op": "finish", ..., "unregister_only": true}; the rest of finish is not
     # done again), or this host's gc retires it once it is past its ttl.
+    idf = odir / "cards" / card / "shared-registration"
     try:
-        reg_id = (odir / "cards" / card / "shared-registration").read_text().strip()
-    except OSError:
+        reg_id = idf.read_text().strip()
+    except FileNotFoundError:
         reg_id = ""  # this run never registered on a shared root
+    except OSError as exc:  # unreadable now: keep the card dir (and the id) for a retry of finish
+        log("shared_registration_id_unreadable", error=str(exc)[:200])
+        return {"ok": False, "status": "incomplete", "error": f"could not read this run's registration id: {exc}"[:300],
+                **done}
     left, why = _unregister_shared(o, odir, card, reg_id, log) if reg_id else ("", "")
     if left:
         done.update(shared_registration_left=left, registration_id=reg_id, unregister_error=why)
