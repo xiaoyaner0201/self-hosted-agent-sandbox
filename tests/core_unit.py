@@ -166,6 +166,36 @@ finally:
     os.environ["HOME"] = old_home
 print("gitconfig allowlist ok")
 
+# 8b. agent_sandbox_push_gitconfig=false (a persistent per-owner HOME shared by concurrent runs): the claim never
+# touches ~/.gitconfig; default stays on
+def _init_calls(cfg):
+    calls = []
+    s = m.Sandbox.__new__(m.Sandbox)
+    s._push_gitconfig_on = str(m._cfg(cfg, "agent_sandbox_push_gitconfig", "AGENT_SANDBOX_PUSH_GITCONFIG",
+                                      True)).lower() in ("true", "1", "yes")
+    s._before_acquire, s._code_dirs, s._sync_paths, s.cwd, s._sync_none = None, [], [], "/w", True
+    s._acquire = lambda: None
+    s.__dict__["_driver"] = type("D", (), {"prepare": lambda self, p: None})()
+    s._exec_simple = lambda cmd, **k: (calls.append(cmd), "/home/agent")[1]
+    s._prepare_paths = lambda p: p
+    s._reset_remote_dirs = lambda d: None
+    s._seed = lambda: None
+    s._push_gitconfig = lambda: calls.append("PUSH_GITCONFIG")
+    s._make_file_sync = lambda: None
+    s._push_env = lambda force=False: None
+    s._initialize()
+    return calls
+_saved_pg = os.environ.pop("AGENT_SANDBOX_PUSH_GITCONFIG", None)  # the default case must not read the caller's env
+try:
+    assert "PUSH_GITCONFIG" in _init_calls({}), "default must keep pushing"
+finally:
+    if _saved_pg is not None:
+        os.environ["AGENT_SANDBOX_PUSH_GITCONFIG"] = _saved_pg
+assert "PUSH_GITCONFIG" in _init_calls({"agent_sandbox_push_gitconfig": "true"})
+off = _init_calls({"agent_sandbox_push_gitconfig": "false"})
+assert "PUSH_GITCONFIG" not in off and not any("gitconfig" in c for c in off), off
+print("gitconfig push switch ok")
+
 # 9. a repository's .git/config in a code dir is sanitized on the way in; other files go as they are
 import tarfile
 code = tempfile.mkdtemp(); repo = os.path.join(code, "r")

@@ -48,7 +48,9 @@ k3s Pod that drops to the sandbox uid), and this one reuses the root helper's co
 Configuration (env): OWNER_BASE_IMAGE (for admin sys-image rebuild), OWNER_DATA_ROOT (data root as mounted here = its host path), OWNER_SYS_HELPER (unix socket of
 the host root helper ai-sbx-sys, for install/build/has), OWNER_RESTIC_CONFIG (root 0600 cold-store config on the
 host; empty = no cold store), OWNER_SANDBOX_NAMESPACES (where card Pods run, for reset/gc busy checks),
-OWNER_PAYLOAD_MAX (bytes, default 8 MiB), OWNER_ADMIT_URL (host admission service, e.g. http://127.0.0.1:8198).
+OWNER_PAYLOAD_MAX (bytes, default 8 MiB), OWNER_ADMIT_URL (host admission service, e.g. http://127.0.0.1:8198),
+OWNER_SHARED_DATA_ROOT (a data root every sandbox host mounts: HOME + shared area there), OWNER_HOST_ID (this host's
+name in the run registrations on that root; default the machine's name).
 """
 from __future__ import annotations
 
@@ -72,6 +74,14 @@ import owner as owner_mod  # noqa: E402
 DATA_ROOT = pathlib.Path(os.environ.get("OWNER_DATA_ROOT", "/srv/owner-data"))
 SYS_SOCK = os.environ.get("OWNER_SYS_HELPER", "")
 RESTIC_CONFIG = os.environ.get("OWNER_RESTIC_CONFIG", "")
+# 0.4.0: a data root every sandbox host mounts (e.g. a JuiceFS volume), as mounted here = its host path. When set, the
+# owner's HOME and shared area live under <OWNER_SHARED_DATA_ROOT>/owners/<kind>/<id>/ instead of next to env/; the
+# caches inside HOME stay on this host (home_caches in the prepare answer). Empty = everything on this host's disk.
+SHARED_DATA_ROOT = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
+REG_PREFIX = "shared-registration."  # cards/<card>/shared-registration.<id>: one per registration on the shared root
+# Which host registered a run on the shared root (gc retires only its own): OWNER_HOST_ID, else this machine's name
+# (the helper runs with the host network, so that is the node's). Data-root paths are no identity: hosts share defaults.
+HOST_ID = os.environ.get("OWNER_HOST_ID", "") or __import__("socket").gethostname()
 PAYLOAD_MAX = int(os.environ.get("OWNER_PAYLOAD_MAX", str(8 * 2**20)))
 UID = 10000
 
@@ -166,6 +176,32 @@ def _owner_dir(o: owner_mod.Owner, create: bool) -> pathlib.Path:
     return d
 
 
+def _shared_dir(o: owner_mod.Owner) -> pathlib.Path | None:
+    """The owner's directory under OWNER_SHARED_DATA_ROOT (same owners/<kind>/<id> layout), or None when unset."""
+    if not SHARED_DATA_ROOT:
+        return None
+    import agent_env
+    d = agent_env.shared_owner_dir(SHARED_DATA_ROOT, str(o.dir("").relative_to("")))
+    real, root = os.path.realpath(d.parent), os.path.realpath(SHARED_DATA_ROOT)
+    if not (real + "/").startswith(root.rstrip("/") + "/"):
+        raise Bad("shared owner dir outside the shared data root")
+    return d
+
+
+def _shared_state(o: owner_mod.Owner) -> pathlib.Path | None:
+    """<shared owner dir>/.owner-state (the cross-host reset gate), created; None without a shared root."""
+    sdir = _shared_dir(o)
+    if sdir is None:
+        return None
+    import agent_env
+    if not sdir.is_symlink():
+        agent_env._mkdir_owned(sdir)
+    st = agent_env.shared_state(sdir)
+    if st is None:
+        raise Bad("the owner's shared state directory is a link")
+    return st
+
+
 def _chown_tree(root: pathlib.Path) -> None:
     for p in [root, *root.rglob("*")]:
         try:
@@ -199,10 +235,14 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     if req.get("_bad"):
         raise Bad(str(req["_bad"]))
     layouts = _layouts(req)
+    if _flag(req, "home") and any(lay.name == "home" for lay in layouts):
+        raise Bad("a store named home collides with the persistent HOME")
     base_image = _str(req, "base_image", IMAGE_RE)
     agent_env_on = _flag(req, "agent_env")
     sys_root = _flag(req, "sys_root")
     quota = int(_num(req, "quota_bytes", 20 * 2**30, 0, 2**42))
+    home_on = _flag(req, "home")
+    home_quota = int(_num(req, "home_quota_bytes", 2 * 2**30, 0, 2**40))
     guard_mode = req.get("guard", "quarantine")
     if guard_mode not in ("quarantine", "report"):
         raise Bad("bad guard")
@@ -214,27 +254,57 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     out: dict = {"owner": o.key, "owner_dir": str(odir)}
     t0 = time.time()
 
-    # the reset gate (agent_reset.py reset marks env-state/resetting while it empties env/ and shared/)
+    # the reset gate (agent_reset.py reset marks env-state/resetting while it empties env/ and shared/). With a shared
+    # data root a reset on another host empties the same HOME and shared area, so the gate is kept there as well:
+    # <shared owner>/.owner-state/ (never mounted into a sandbox) holds that marker, its lock and the cards in flight.
+    sstate = _shared_state(o) if agent_env_on else None
     marker = odir / "env-state" / "resetting"
+    markers = [marker] + ([sstate / "resetting"] if sstate is not None else [])
     waited = 0.0
-    while marker.exists() and waited < wait_reset:
+    while any(m.exists() for m in markers) and waited < wait_reset:
         time.sleep(2)
         waited += 2
     if waited:
         out["reset_wait_s"] = waited
-    # Check and card registration under the owner's gate lock; reset publishes its marker under the same lock,
+    # Check and card registration under the owner's gate lock(s); reset publishes its marker under the same lock,
     # so either reset sees this card in flight, or this prepare sees the marker. No interleaving admits both.
+    # Lock order: local, then shared (reset takes only one of them at a time).
+    import contextlib
     import fcntl
     (odir / "env-state").mkdir(parents=True, exist_ok=True)
-    with open(odir / "env-state" / "gate.lock", "a") as gate:
-        fcntl.flock(gate, fcntl.LOCK_EX)
-        if marker.exists():  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
+    with contextlib.ExitStack() as stack:
+        for lock_path in [odir / "env-state" / "gate.lock"] + ([sstate / "gate.lock"] if sstate is not None else []):
+            gate = stack.enter_context(open(lock_path, "a"))
+            fcntl.flock(gate, fcntl.LOCK_EX)
+        if any(m.exists() for m in markers):  # the wait ran out (or was 0): never admit a run while a reset may still empty env/
             log("prepare_refused_resetting", waited=waited)
             return {"ok": False, "status": "resetting", "error": "owner environment reset in progress; retry later",
                     **out}
         card_dir = odir / "cards" / card
         card_dir.mkdir(parents=True, exist_ok=True)
         (card_dir / "env-gate-passed").write_text(str(time.time()))
+        if sstate is not None:
+            import secrets
+            reg_id = secrets.token_hex(8)
+            # The local record first, durable (file and every directory entry up to the owner dir): a published
+            # registration always has its withdrawal id here. One file per registration, so an earlier one of the
+            # same card keeps its own id until it is withdrawn.
+            fd = os.open(card_dir / f"{REG_PREFIX}{reg_id}", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o644)
+            with os.fdopen(fd, "w") as f:
+                f.write(reg_id)
+                f.flush()
+                os.fsync(f.fileno())
+            for d in (card_dir, card_dir.parent, odir, odir.parent):
+                dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            (sstate / "cards").mkdir(exist_ok=True)
+            tmp = sstate / "cards" / f".{card}.{reg_id}.tmp"
+            tmp.write_text(json.dumps({"t": time.time(), "host": HOST_ID, "id": reg_id, "data_root": str(DATA_ROOT)}))
+            os.replace(tmp, sstate / "cards" / card)  # never an empty or half-written registration
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:
@@ -250,6 +320,12 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     if agent_env_on:
         import agent_env
         env_dir, shared_dir = agent_env.ensure_dirs(odir)
+        sdir = _shared_dir(o)
+        if sdir is not None:
+            sh = agent_env.ensure_shared(odir, sdir)
+            if sh is None:
+                raise Bad("the owner's shared directory is a link")
+            shared_dir = sh
         guard = agent_env.guard_scan(env_dir, guard_mode, _names(req, "protect", NAME_RE), _names(req, "image_prefixes", PREFIX_RE))
         if guard["shadowing"]:
             log("agent_env_guard", **guard)
@@ -270,6 +346,17 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         out["wrapper_hook"] = agent_env.install_wrapper_hook(str(cc))
         _chown_tree(cc)
         out["card_cache"] = str(cc)
+        # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)
+        if home_on:
+            home = agent_env.ensure_home(odir, sdir)
+            if home is not None:
+                h_ro, h_reason = agent_env.home_mount_mode(home, home_quota, odir, agent_env.home_generation(sdir))
+                agent_env.write_readonly_marker(home, h_ro, h_reason)
+                out.update(home=str(home), home_readonly=h_ro, home_readonly_reason=h_reason)
+                if sdir is not None:  # caches stay on this host, mounted over the same paths inside HOME
+                    out["home_caches"] = agent_env.home_cache_dirs(odir, home)
+            else:
+                log("owner_home_link", note="home/ is a link: this run gets a per-run HOME")
 
     # system packages + the owner's own image
     image, info = base_image, {"source": "base"}
@@ -294,7 +381,8 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         image, info = sys_image.image_for_card(odir, base_image)
         out["rebuild_pending"] = sys_image.plan(odir, base_image)["action"] in ("layer", "full", "reset")
     out.update(image=image, image_info=info, secs=round(time.time() - t0, 2))
-    log("owner_prepare", **{k: v for k, v in out.items() if k in ("image", "secs", "env_readonly", "inline_build")})
+    log("owner_prepare", **{k: v for k, v in out.items() if k in ("image", "secs", "env_readonly", "home_readonly",
+                                                                    "inline_build")})
     return {"ok": True, **out}
 
 
@@ -351,6 +439,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
     quota = int(_num(req, "quota_bytes", 20 * 2**30, 0, 2**42))
     card_started = _num(req, "card_started", time.time(), 0, 4e9)
     snapshot_secs = int(_num(req, "env_snapshot_secs", 86400, 0, 10**7))
+    home_quota = int(_num(req, "home_quota_bytes", 2 * 2**30, 0, 2**40))
     redact = req.get("redact") or []
     if not isinstance(redact, list) or not all(isinstance(v, str) for v in redact) or len(redact) > 200:
         raise Bad("bad redact")
@@ -359,6 +448,15 @@ def op_finish(req: dict, payload: bytes) -> dict:
     log = _log_to(odir, {"card": card_ref, "task": task, "agent": who})
     t0 = time.time()
     done: dict = {}
+    if _flag(req, "unregister_only"):
+        # the retry an "incomplete" finish asks for: only the shared registration it named, nothing of the run again
+        reg_id = _str(req, "registration_id", re.compile(r"^[0-9a-f]{16}$"))
+        left, why = _unregister_shared(o, odir, card, reg_id, log)
+        if left:
+            return {"ok": False, "status": "incomplete", "shared_registration_left": left, "registration_id": reg_id,
+                    "error": f"the run's registration on the shared root could not be withdrawn: {why}"}
+        _drop_card_dir(odir, card)  # kept by the incomplete finish; only once no registration of it is left
+        return {"ok": True, "unregistered": True}
 
     # 1. the card's extension log (sent by the scheduler, already redacted there; masked again here)
     if payload:
@@ -430,10 +528,18 @@ def op_finish(req: dict, payload: bytes) -> dict:
     if req.get("link_sweep"):
         import link_sweep
         try:
-            sw = link_sweep.sweep(odir, _paths(req, "link_keep") + (str(odir), os.path.realpath(odir)),
+            import agent_env
+            keep = _paths(req, "link_keep") + agent_env.PLATFORM_LINK_TARGETS
+            sw = link_sweep.sweep(odir, keep + (str(odir), os.path.realpath(odir)),
                                   audit=odir / "env-state" / "link-sweep.jsonl", ref=card_ref)
             done["link_sweep"] = {k: v for k, v in sw.items() if k != "removed_entries"}
             log("link_sweep", **done["link_sweep"], sample=sw.get("removed_entries", [])[:5])
+            sdir = _shared_dir(o)
+            if sdir is not None and sdir.is_dir() and not sdir.is_symlink():  # HOME + shared area live there
+                ssw = link_sweep.sweep(sdir, keep + (str(sdir), os.path.realpath(sdir)),
+                                       audit=odir / "env-state" / "link-sweep.jsonl", ref=card_ref)
+                done["link_sweep_shared"] = {k: v for k, v in ssw.items() if k != "removed_entries"}
+                log("link_sweep_shared", **done["link_sweep_shared"], sample=ssw.get("removed_entries", [])[:5])
         except Exception as exc:  # noqa: BLE001
             log("link_sweep_error", error=str(exc)[:300])
 
@@ -445,12 +551,18 @@ def op_finish(req: dict, payload: bytes) -> dict:
             post = agent_env.post_card(envp, card_started, quota)
             log("agent_env_post", **post)
             done["env_bytes"] = post.get("bytes")
+            sdir = _shared_dir(o)
+            home = (sdir if sdir is not None else odir) / agent_env.HOME_DIR
+            if home.is_dir() and not home.is_symlink() and not (home / ".git").exists():
+                ph = agent_env.post_home(home, home_quota, odir, agent_env.home_generation(sdir))
+                log("agent_home_post", **ph)
+                done["home_bytes"] = ph.get("bytes")
             cfg = _restic_cfg()
             if cfg and agent_env.snapshot_due(envp, snapshot_secs):
                 import cold_store
-                s = cold_store.snapshot_paths(cfg, who, [str(envp), str(odir / "shared")],
+                s = cold_store.snapshot_paths(cfg, who, agent_env.snapshot_dirs(odir, sdir),
                                               tags=["kind:agent-env", f"owner:{o.key}", f"card:{card_ref}"],
-                                              excludes=[str(envp / x) for x in agent_env.SNAPSHOT_EXCLUDES])
+                                              excludes=agent_env.snapshot_excludes(odir, sdir))
                 log("agent_env_snapshot", **s)
                 agent_env.mark_snapshot(envp)
         except Exception as exc:  # noqa: BLE001
@@ -467,10 +579,136 @@ def op_finish(req: dict, payload: bytes) -> dict:
         except Exception as exc:  # noqa: BLE001
             log("restic_snapshot_err", error=str(exc)[:300])
 
-    shutil.rmtree(odir / "cards" / card, ignore_errors=True)
+    # withdraw this run's registration on the shared root (a few tries: the shared filesystem may blink). If it stays,
+    # say so: the caller retries just that ({"op": "finish", ..., "unregister_only": true}; the rest of finish is not
+    # done again), or this host's gc retires it once it is past its ttl.
+    try:
+        reg_ids = _reg_ids(odir, card)
+    except FileNotFoundError:
+        reg_ids = []  # no card dir: nothing registered
+    except OSError as exc:  # unreadable now: keep the card dir (and the ids) for a retry of finish
+        log("shared_registration_id_unreadable", error=str(exc)[:200])
+        return {"ok": False, "status": "incomplete", "error": f"could not read this run's registration ids: {exc}"[:300],
+                **done}
+    left_all = []
+    for reg_id in reg_ids:  # every registration of this card (normally one)
+        left, why = _unregister_shared(o, odir, card, reg_id, log)
+        if left:
+            left_all.append({"path": left, "registration_id": reg_id, "error": why})
+    if left_all:  # the card dir keeps those ids: a plain retry of finish (or unregister_only) can still withdraw them
+        done.update(shared_registration_left=left_all[0]["path"], registration_id=left_all[0]["registration_id"],
+                    unregister_error=left_all[0]["error"], shared_registrations_left=left_all)
+    else:
+        _drop_card_dir(odir, card)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
+    if left_all:
+        return {"ok": False, "status": "incomplete", "error": "the run's registration on the shared root could not "
+                "be withdrawn; retry finish or unregister_only (gc retires it after its ttl)", **done}
     return {"ok": True, **done}
+
+
+def _unregister_shared(o: owner_mod.Owner, odir: pathlib.Path, card: str, reg_id: str, log) -> tuple[str, str]:
+    """Withdraw registration ``reg_id`` of run ``card`` on the shared root: (path left behind, why) or ("", "") when
+    it is confirmed gone. Under both gate locks (prepare's order) and only when it is still that registration: a
+    later prepare of the same card has its own id and is kept. "Gone" needs the shared cards/ directory to be there:
+    a shared mount that is down (an empty mount point) or a linked component is never taken for "nothing to do"."""
+    import contextlib
+    import fcntl
+    try:
+        sdir = _shared_dir(o)
+    except Bad as exc:
+        return str(o.key), f"shared owner dir not usable: {exc}"
+    if sdir is None:
+        return "", ""
+    st = sdir / agent_env_state_dir()
+    reg = st / "cards" / card
+    if sdir.is_symlink() or st.is_symlink() or (st / "cards").is_symlink() or not (st / "cards").is_dir():
+        return str(reg), "the shared state directory is missing or a link (is the shared filesystem mounted?)"
+    why = ""
+    for i in range(3):
+        try:
+            with contextlib.ExitStack() as stack:
+                for lock_path in (odir / "env-state" / "gate.lock", st / "gate.lock"):
+                    lfd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+                    fcntl.flock(stack.enter_context(os.fdopen(lfd, "a")), fcntl.LOCK_EX)
+                try:
+                    fd = os.open(reg, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd) as fh:
+                        cur = json.loads(fh.read())  # an empty or broken record raises: never taken for "gone"
+                except FileNotFoundError:
+                    cur = {}
+                if cur.get("id") == reg_id:
+                    reg.unlink()
+                # gone, or replaced by a later prepare of the same card (that one stays): this id is done
+                _card_fd_op(odir, card, lambda cfd: _unlink_at(cfd, f"{REG_PREFIX}{reg_id}"))
+                return "", ""
+        except (OSError, ValueError) as exc:
+            why = str(exc)[:200]
+            log("shared_card_unregister_error", attempt=i + 1, error=why)
+            time.sleep(0.5 * (i + 1))
+    return str(reg), why
+
+
+def _card_fd_op(odir: pathlib.Path, card: str, fn):
+    """fn(fd of odir/cards/<card>), every component opened with O_DIRECTORY|O_NOFOLLOW (a linked cards/ or card dir
+    is never followed: FileNotFoundError / OSError instead)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    ofd = os.open(odir, flags)
+    try:
+        cfd = os.open("cards", flags, dir_fd=ofd)
+        try:
+            kfd = os.open(card, flags, dir_fd=cfd)
+            try:
+                return fn(kfd)
+            finally:
+                os.close(kfd)
+        finally:
+            os.close(cfd)
+    finally:
+        os.close(ofd)
+
+
+def _unlink_at(dfd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+
+
+def _reg_ids(odir: pathlib.Path, card: str) -> list[str]:
+    """The registration ids recorded in cards/<card> (read without following links)."""
+    return sorted(n[len(REG_PREFIX):] for n in _card_fd_op(odir, card, os.listdir) if n.startswith(REG_PREFIX))
+
+
+def _drop_card_dir(odir: pathlib.Path, card: str) -> None:
+    """Remove cards/<card> under the local gate lock, unless a registration id is (again) in it: a prepare of the
+    same card may have registered anew meanwhile; its dir and id stay for its own finish. Never through a link."""
+    import fcntl
+    lfd = os.open(odir / "env-state" / "gate.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(lfd, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if _reg_ids(odir, card):
+                return
+        except OSError:  # gone, or a link where a directory should be: nothing of ours to remove
+            return
+        import agent_env
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        ofd = os.open(odir, flags)
+        try:
+            cfd = os.open("cards", flags, dir_fd=ofd)
+            try:
+                agent_env._remove_tree_at(cfd, card)
+            finally:
+                os.close(cfd)
+        finally:
+            os.close(ofd)
+
+
+def agent_env_state_dir() -> str:
+    import agent_env
+    return agent_env.SHARED_STATE_DIR
 
 
 def _restic_cfg() -> dict | None:
@@ -483,7 +721,8 @@ def _restic_cfg() -> dict | None:
 
 
 def op_gc(req: dict, _payload: bytes) -> dict:
-    """Card dirs (cards/<card>, card-cache/<card>) left by a scheduler that died before finish: older than ttl_s and
+    """Card dirs (cards/<card>, card-cache/<card>) and, with a shared data root, this host's run registrations there,
+    left by a scheduler that died before finish: older than ttl_s and
     not named in ``active`` (the card dirs of runs the scheduler still has; it lists them with its own kubectl, this
     helper has no cluster identity). One owner per call, or every owner when none is named."""
     ttl = _num(req, "ttl_s", 6 * 3600, 600, 30 * 86400)
@@ -515,6 +754,50 @@ def op_gc(req: dict, _payload: bytes) -> dict:
                     else:
                         d.unlink(missing_ok=True)
                 removed.append(f"{o.key}/{top}/{d.name}")
+        # the run's registration on the shared root (OWNER_SHARED_DATA_ROOT): only the ones this host made (HOST_ID;
+        # another host's runs are not in ``active``), by the same rule as the card dirs
+        try:
+            sdir = _shared_dir(o)
+        except Bad:
+            sdir = None
+        sc = sdir / agent_env_state_dir() / "cards" if sdir is not None else None
+        # never through a link a sandbox could have planted: the owner dir, .owner-state and cards/ all real dirs
+        if sc is not None and not sdir.is_symlink() and not sc.parent.is_symlink() and sc.is_dir() \
+                and not sc.is_symlink():
+            def stale(f: pathlib.Path) -> bool:
+                try:
+                    fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd) as fh:
+                        rec = json.loads(fh.read())
+                        age = now - os.fstat(fh.fileno()).st_mtime
+                    return (rec.get("host") == HOST_ID and age >= ttl and f.name not in active
+                            and bool(CARD_RE.match(f.name)))
+                except (OSError, ValueError, AttributeError):
+                    return False  # a link, unreadable or from an older helper: kept
+            for f in list(sc.iterdir()):
+                if not stale(f):
+                    kept += 1
+                    continue
+                if not dry:
+                    # under both gate locks, in prepare's order (local, then shared), and checked again: a prepare of
+                    # the same card may have just registered it anew
+                    import contextlib
+                    import fcntl
+                    with contextlib.ExitStack() as stack:
+                        try:
+                            for lock_path in (odir / "env-state" / "gate.lock", sc.parent / "gate.lock"):
+                                if lock_path.parent.is_symlink():
+                                    raise OSError("gate directory is a link")
+                                lfd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+                                fcntl.flock(stack.enter_context(os.fdopen(lfd, "a")), fcntl.LOCK_EX)
+                        except OSError:  # e.g. a link planted at gate.lock: not both locks, so not removed
+                            kept += 1
+                            continue
+                        if not stale(f):
+                            kept += 1
+                            continue
+                        f.unlink(missing_ok=True)
+                removed.append(f"{o.key}/shared-cards/{f.name}")
     return {"ok": True, "removed": removed, "kept": kept, "dry_run": dry}
 
 
@@ -600,14 +883,16 @@ OPS = {"prepare": op_prepare, "store-commit": op_store_commit, "sys-install": op
 
 def _privileged_part(req: dict) -> None:
     """The one step that needs root: after a card with root installs, chown back to the sandbox uid every entry of the
-    owner's env/ and shared/ (the host root helper's fixown, same code; never follows links). Nothing else runs as root."""
+    owner's env/, shared/ and home/ (the host root helper's fixown, same code; never follows links). Nothing else runs as root."""
     req.pop("_fixown", None)
-    if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True:
+    if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True \
+            or req.get("unregister_only") is True:  # that retry only withdraws a registration
         return
     import sys_helper
     sys_helper.AGENT_DATA, sys_helper.UID = str(DATA_ROOT), UID
     o = _owner(req)
-    res = sys_helper.op_fixown({"owner": o.key})
+    sdir = _shared_dir(o)  # realpath-checked against the shared root; HOME and shared area live there
+    res = sys_helper.op_fixown({"owner": o.key}, shared_base=str(sdir) if sdir is not None else None)
     req["_fixown"] = {k: v for k, v in res.items() if k != "paths"}
 
 

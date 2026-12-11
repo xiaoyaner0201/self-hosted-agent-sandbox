@@ -589,6 +589,11 @@ class Sandbox:
         if self._persistent and self._watchdog_on:
             raise ValueError("agent-sandbox: watchdog deletes the sandbox when this process dies; "
                              "it cannot be combined with persistent mode")
+        # ~/.gitconfig in the sandbox := the allowlisted part of the host's, at every claim. Off for a caller whose
+        # sandbox HOME is a persistent per-owner directory shared by concurrent runs (it would delete what those runs
+        # and earlier ones set with `git config --global`); identity and credentials then come from GIT_* variables.
+        self._push_gitconfig_on = str(_cfg(cc, "agent_sandbox_push_gitconfig", "AGENT_SANDBOX_PUSH_GITCONFIG",
+                                           True)).lower() in ("true", "1", "yes")
         self._strict_pull = str(_cfg(cc, "agent_sandbox_strict_pull", "AGENT_SANDBOX_STRICT_PULL",
                                     False)).lower() in ("true", "1", "yes")
         self._pull_pending = False
@@ -671,7 +676,8 @@ class Sandbox:
                           f"mkdir -p {shlex.quote(self.cwd)} 2>/dev/null || true")
         self._reset_remote_dirs(self._code_dirs)
         self._seed()
-        self._push_gitconfig()
+        if getattr(self, "_push_gitconfig_on", True):  # objects built without __init__ (subclasses, tests): as before
+            self._push_gitconfig()
         self._file_sync = self._make_file_sync()
         if self._file_sync is not None:
             self._file_sync.sync(force=True)

@@ -423,16 +423,21 @@ def op_bundle(req: dict) -> dict:
         return {"ok": False, "error": err, "secs": round(time.time() - t0, 2)}
 
 
-def op_fixown(req: dict) -> dict:
-    """Ownership back to the sandbox uid under the owner's env/ and shared/. Walks by directory file descriptors
+def op_fixown(req: dict, shared_base: str | None = None) -> dict:
+    """Ownership back to the sandbox uid under the owner's env/, shared/ and home/. Walks by directory file descriptors
     (os.fwalk, never into a link) and changes each entry relative to its directory's descriptor without following it,
-    so a directory swapped for a link while this runs (another run of the same owner) is never walked through."""
+    so a directory swapped for a link while this runs (another run of the same owner) is never walked through.
+
+    ``shared_base`` (in-process callers only, never from a request): the owner's directory on a shared data root,
+    where shared/ and home/ then live; env/ stays under the local owner directory."""
     base = owner_dir(req)
     if base is None:
         return {"ok": False, "error": "bad owner"}
     fixed, seen = [], 0
-    for sub in ("env", "shared"):
-        top = os.path.join(base, sub)
+    tops = [os.path.join(base, "env")] + [os.path.join(shared_base or base, sub) for sub in ("shared", "home")]
+    if shared_base and os.path.islink(shared_base):
+        tops = tops[:1]
+    for top in tops:
         if os.path.islink(top) or not os.path.isdir(top):
             continue
         for root, dirs, files, dfd in os.fwalk(top, follow_symlinks=False):
