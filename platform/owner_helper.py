@@ -641,10 +641,15 @@ def op_gc(req: dict, _payload: bytes) -> dict:
                     import contextlib
                     import fcntl
                     with contextlib.ExitStack() as stack:
-                        for lock_path in (odir / "env-state" / "gate.lock", sc.parent / "gate.lock"):
-                            if lock_path.parent.is_dir() and not lock_path.parent.is_symlink():
+                        try:
+                            for lock_path in (odir / "env-state" / "gate.lock", sc.parent / "gate.lock"):
+                                if lock_path.parent.is_symlink():
+                                    raise OSError("gate directory is a link")
                                 lfd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
                                 fcntl.flock(stack.enter_context(os.fdopen(lfd, "a")), fcntl.LOCK_EX)
+                        except OSError:  # e.g. a link planted at gate.lock: not both locks, so not removed
+                            kept += 1
+                            continue
                         if not stale(f):
                             kept += 1
                             continue
