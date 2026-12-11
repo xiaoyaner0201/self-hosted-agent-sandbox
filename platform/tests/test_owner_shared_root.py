@@ -714,14 +714,8 @@ class HelperPrepare(unittest.TestCase):
         oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
                        "agent_env": True, "home": True}, b"")
         cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
-        real_iterdir = pathlib.Path.iterdir
-
-        def eio(p, *a, **kw):
-            if p == cdir:
-                raise OSError(5, "Input/output error")
-            return real_iterdir(p, *a, **kw)
         req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1", "task": "t1"}
-        with mock.patch.object(pathlib.Path, "iterdir", eio):
+        with mock.patch.object(oh.os, "listdir", side_effect=OSError(5, "Input/output error")):
             fin = oh.op_finish(req, b"")
         self.assertFalse(fin["ok"])
         self.assertTrue(cdir.exists())
@@ -747,6 +741,34 @@ class HelperPrepare(unittest.TestCase):
         self.assertTrue(fin["ok"], fin)
         self.assertFalse(reg.exists())  # the earlier registration is still withdrawn
         del real_fsync
+
+    def test_linked_cards_dir_is_never_followed(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        import shutil
+        odir = data / "owners" / "agent" / "dev-a"
+        victim = t / "victim-cards"
+        shutil.move(str(odir / "cards"), str(victim))
+        os.symlink(victim, odir / "cards")
+        before = sorted(p.name for p in (victim / "c1-abcd").iterdir())
+        oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                      "task": "t1"}, b"")
+        self.assertEqual(sorted(p.name for p in (victim / "c1-abcd").iterdir()), before)
+
+    def test_empty_shared_record_is_not_taken_for_withdrawn(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        reg.write_text("")
+        with mock.patch.object(oh.time, "sleep"):
+            fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                                "task": "t1"}, b"")
+        self.assertFalse(fin["ok"])
+        self.assertEqual(fin["status"], "incomplete")
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        self.assertTrue(any(p.name.startswith("shared-registration.") for p in cdir.iterdir()))
 
     def test_gc_never_walks_a_linked_owner_state(self):
         t = pathlib.Path(tempfile.mkdtemp())

@@ -302,8 +302,9 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
                 finally:
                     os.close(dfd)
             (sstate / "cards").mkdir(exist_ok=True)
-            (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "host": HOST_ID, "id": reg_id,
-                                                              "data_root": str(DATA_ROOT)}))
+            tmp = sstate / "cards" / f".{card}.{reg_id}.tmp"
+            tmp.write_text(json.dumps({"t": time.time(), "host": HOST_ID, "id": reg_id, "data_root": str(DATA_ROOT)}))
+            os.replace(tmp, sstate / "cards" / card)  # never an empty or half-written registration
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:
@@ -582,8 +583,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
     # say so: the caller retries just that ({"op": "finish", ..., "unregister_only": true}; the rest of finish is not
     # done again), or this host's gc retires it once it is past its ttl.
     try:
-        reg_ids = sorted(p.name[len(REG_PREFIX):] for p in (odir / "cards" / card).iterdir()
-                         if p.name.startswith(REG_PREFIX))
+        reg_ids = _reg_ids(odir, card)
     except FileNotFoundError:
         reg_ids = []  # no card dir: nothing registered
     except OSError as exc:  # unreadable now: keep the card dir (and the ids) for a retry of finish
@@ -635,13 +635,13 @@ def _unregister_shared(o: owner_mod.Owner, odir: pathlib.Path, card: str, reg_id
                 try:
                     fd = os.open(reg, os.O_RDONLY | os.O_NOFOLLOW)
                     with os.fdopen(fd) as fh:
-                        cur = json.loads(fh.read() or "{}")
+                        cur = json.loads(fh.read())  # an empty or broken record raises: never taken for "gone"
                 except FileNotFoundError:
                     cur = {}
                 if cur.get("id") == reg_id:
                     reg.unlink()
                 # gone, or replaced by a later prepare of the same card (that one stays): this id is done
-                (odir / "cards" / card / f"{REG_PREFIX}{reg_id}").unlink(missing_ok=True)
+                _card_fd_op(odir, card, lambda cfd: _unlink_at(cfd, f"{REG_PREFIX}{reg_id}"))
                 return "", ""
         except (OSError, ValueError) as exc:
             why = str(exc)[:200]
@@ -650,20 +650,60 @@ def _unregister_shared(o: owner_mod.Owner, odir: pathlib.Path, card: str, reg_id
     return str(reg), why
 
 
+def _card_fd_op(odir: pathlib.Path, card: str, fn):
+    """fn(fd of odir/cards/<card>), every component opened with O_DIRECTORY|O_NOFOLLOW (a linked cards/ or card dir
+    is never followed: FileNotFoundError / OSError instead)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    ofd = os.open(odir, flags)
+    try:
+        cfd = os.open("cards", flags, dir_fd=ofd)
+        try:
+            kfd = os.open(card, flags, dir_fd=cfd)
+            try:
+                return fn(kfd)
+            finally:
+                os.close(kfd)
+        finally:
+            os.close(cfd)
+    finally:
+        os.close(ofd)
+
+
+def _unlink_at(dfd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+
+
+def _reg_ids(odir: pathlib.Path, card: str) -> list[str]:
+    """The registration ids recorded in cards/<card> (read without following links)."""
+    return sorted(n[len(REG_PREFIX):] for n in _card_fd_op(odir, card, os.listdir) if n.startswith(REG_PREFIX))
+
+
 def _drop_card_dir(odir: pathlib.Path, card: str) -> None:
     """Remove cards/<card> under the local gate lock, unless a registration id is (again) in it: a prepare of the
-    same card may have registered anew meanwhile; its dir and id stay for its own finish."""
+    same card may have registered anew meanwhile; its dir and id stay for its own finish. Never through a link."""
     import fcntl
-    d = odir / "cards" / card
     lfd = os.open(odir / "env-state" / "gate.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
     with os.fdopen(lfd, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            if any(p.name.startswith(REG_PREFIX) for p in d.iterdir()):
+            if _reg_ids(odir, card):
                 return
-        except FileNotFoundError:
+        except OSError:  # gone, or a link where a directory should be: nothing of ours to remove
             return
-        shutil.rmtree(d, ignore_errors=True)
+        import agent_env
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        ofd = os.open(odir, flags)
+        try:
+            cfd = os.open("cards", flags, dir_fd=ofd)
+            try:
+                agent_env._remove_tree_at(cfd, card)
+            finally:
+                os.close(cfd)
+        finally:
+            os.close(ofd)
 
 
 def agent_env_state_dir() -> str:
