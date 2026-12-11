@@ -6,9 +6,11 @@ An owner's HOME and shared area can live on a filesystem every sandbox host moun
 JuiceFS), so the owner can run on any host and still see them; everything rebuildable stays on the host's own disk.
 
 - `owner_helper.py`: `OWNER_SHARED_DATA_ROOT` (unset = unchanged). `prepare` then answers `home` and `shared` under
-  `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for every `HOME_CACHE_DIRS`
-  entry, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. The caller mounts them over the
-  same paths inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no variable to redirect).
+  `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for the `HOME_CACHE_DIRS`
+  entries, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. `prepare` does not mount them:
+  the caller mounts each over the same path inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no
+  variable to redirect). An entry whose path inside HOME runs through a link or cannot be created is left out; that
+  cache is then written into the shared HOME.
   `finish` measures the shared HOME; its usage record stays in the local `env-state/`.
 - `owners/agent_env.py`: `ensure_home(owner_root, shared_root=None)`, `ensure_shared`, `home_cache_dirs`,
   `shared_owner_dir`; `home_mount_mode` / `post_home` take the local state root. Never through a planted link.
@@ -26,8 +28,8 @@ JuiceFS), so the owner can run on any host and still see them; everything rebuil
   descriptors opened without following links, so a cache path swapped for a link by a running sandbox is never
   followed (also for the local HOME).
 - `reset` uses the owner's canonical `owners/<kind>/<id>` on the shared root also for an Agent still in the legacy
-  local layout; it succeeds without a snapshot when there is nothing to clear; it refuses to clear a `home/` holding a
-  git store, and `prepare` with `home` refuses a store named `home`.
+  local layout; it succeeds without a snapshot when there is nothing to clear; it refuses to clear a `home/` that is
+  itself a git store (`home/.git`; a repository nested deeper in HOME is cleared with it), and `prepare` with `home` refuses a store named `home`.
 - The links `agent-env repo-config` plants in HOME (`/tmp/.sandbox-repo/settings.xml`, `/tmp/.sandbox-repo/npmrc`)
   are kept by the end-of-run link sweep (exact targets only).
 - `gc` also retires this host's stale run registrations on the shared root (another host's are left to its own gc;

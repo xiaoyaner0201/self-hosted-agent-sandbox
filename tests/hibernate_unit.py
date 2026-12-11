@@ -21,7 +21,11 @@ FAKE = textwrap.dedent('''\
     S = os.environ["FAKE_SBX_STATE"]; R = os.environ["FAKE_SBX_ROOT"]
     a = sys.argv[1:]; a = a[a.index("-n") + 2:]
     st = json.load(open(S))
-    def save(): json.dump(st, open(S, "w"))
+    def save():  # tmp + rename: a kubectl killed by its caller's timeout never leaves S half-written
+        tmp = "%s.%d" % (S, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, S)
     st.setdefault("log", []).append(" ".join(a[:3])); save()
     if a[0] == "apply":
         sys.stdin.read(); sys.exit(0)
@@ -108,6 +112,36 @@ class HibernateTests(unittest.TestCase):
         s["polls"] = 0
         self.state.write_text(json.dumps(s))
         self.assertIsNotNone(self.sb.resume(wait=5, poll=0.05))
+
+    def test_kubectl_killed_mid_write_keeps_state_readable(self):
+        # resume() runs kubectl with timeout=min(20, left()): near the deadline that is milliseconds, and
+        # subprocess.run SIGKILLs the fake inside save(). A truncate-then-write save left s.json empty
+        # (CI: JSONDecodeError in test_queued_resume_raises_and_keeps_its_place). Made deterministic:
+        # a sitecustomize parks the fake's first json.dump (after its file was opened) until it is killed.
+        import subprocess
+        import time
+        hook = Path(self.tmp.name) / "hook"
+        hook.mkdir()
+        parked = Path(self.tmp.name) / "parked"
+        (hook / "sitecustomize.py").write_text(textwrap.dedent(f'''\
+            import json, time
+            def _park(obj, fp, *a, **k):
+                open({str(parked)!r}, "w").close()
+                time.sleep(30)
+            json.dump = _park
+        '''))
+        env = dict(os.environ, PYTHONPATH=str(hook))
+        p = subprocess.Popen(self.sb._k("get", "sandbox", "pod-1", "-o", "json"), env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while not parked.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(parked.exists(), "fake kubectl reached save()")
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(self.st()["mode"], "Running", "state stays whole when its writer is killed")
 
     def test_lock_wait_counts_against_the_budget(self):
         import threading
