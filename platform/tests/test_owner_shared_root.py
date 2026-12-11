@@ -433,13 +433,13 @@ class HelperPrepare(unittest.TestCase):
         # a registration made anew while gc decides (same card, fresh mtime) is kept
         (st / "c4-abcd").write_text(json.dumps({"t": 0, "host": oh.HOST_ID}))
         os.utime(st / "c4-abcd", (old, old))
-        real_stale_open = open
+        real_os_open = os.open
 
         def refresh_on_lock(p, *a, **kw):
             if str(p).endswith("gate.lock") and (st / "c4-abcd").exists():
                 os.utime(st / "c4-abcd")  # prepare refreshed it just before gc took the locks
-            return real_stale_open(p, *a, **kw)
-        with mock.patch("builtins.open", refresh_on_lock):
+            return real_os_open(p, *a, **kw)
+        with mock.patch.object(oh.os, "open", refresh_on_lock):
             oh.op_gc({"owner": "agent:dev-a", "active": []}, b"")
         self.assertTrue((st / "c4-abcd").exists())
         # an active run keeps its registration
@@ -448,6 +448,51 @@ class HelperPrepare(unittest.TestCase):
         os.utime(st / "c3-abcd", (old, old))
         oh.op_gc({"owner": "agent:dev-a", "active": ["c3-abcd"]}, b"")
         self.assertTrue((st / "c3-abcd").exists())
+
+    def test_gc_never_walks_a_linked_owner_state(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared, outside = t / "data", t / "jfs", t / "outside"
+        data.mkdir()
+        shared.mkdir()
+        (outside / "cards").mkdir(parents=True)
+        oh = self._helper(data, str(shared))
+        (data / "owners" / "agent" / "dev-a").mkdir(parents=True)
+        s = agent_env.shared_owner_dir(shared, "owners/agent/dev-a")
+        s.mkdir(parents=True)
+        os.symlink(outside, s / agent_env.SHARED_STATE_DIR)
+        f = outside / "cards" / "c1-abcd"
+        f.write_text(json.dumps({"t": 0, "host": oh.HOST_ID}))
+        old = time.time() - 7 * 3600
+        os.utime(f, (old, old))
+        g = oh.op_gc({"owner": "agent:dev-a", "active": []}, b"")
+        self.assertTrue(g["ok"])
+        self.assertTrue(f.exists())
+        self.assertFalse((outside / "gate.lock").exists())
+
+    def test_gc_skips_a_registration_whose_gate_lock_is_a_link(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared = t / "data", t / "jfs"
+        data.mkdir()
+        shared.mkdir()
+        oh = self._helper(data, str(shared))
+        for agent in ("dev-a", "dev-b"):
+            out = oh.op_prepare({"owner": f"agent:{agent}", "card": "c1-abcd", "card_ref": "REF-1",
+                                 "base_image": "img:1", "agent_env": True, "home": True}, b"")
+            self.assertTrue(out["ok"], out)
+        old = time.time() - 7 * 3600
+        sts = {a: agent_env.shared_owner_dir(shared, f"owners/agent/{a}") / agent_env.SHARED_STATE_DIR
+               for a in ("dev-a", "dev-b")}
+        for st in sts.values():
+            os.utime(st / "cards" / "c1-abcd", (old, old))
+        victim = t / "victim"
+        victim.write_text("keep")
+        (sts["dev-a"] / "gate.lock").unlink()
+        os.symlink(victim, sts["dev-a"] / "gate.lock")
+        g = oh.op_gc({"active": []}, b"")  # every owner
+        self.assertTrue(g["ok"])
+        self.assertTrue((sts["dev-a"] / "cards" / "c1-abcd").exists())  # not both locks: kept
+        self.assertFalse((sts["dev-b"] / "cards" / "c1-abcd").exists())  # the next owner is still cleaned
+        self.assertEqual(victim.read_text(), "keep")
 
     def test_store_named_home_refused_with_home(self):
         t = pathlib.Path(tempfile.mkdtemp())
