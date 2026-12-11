@@ -201,7 +201,7 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
             return 2, rec
         shared, home = sdir / "shared", sdir / agent_env.HOME_DIR
         rec["shared_root"] = str(sdir)
-    if (home / ".git").exists():
+    if home.is_dir() and not home.is_symlink() and (home / ".git").exists():
         # a git store in the HOME (e.g. one a caller laid out as "home" before 0.3.0): never clear it as a HOME
         rec.update(result="refused", error="home/ holds a git store; rename that store before resetting the HOME")
         _audit(root, agent_root, rec)
@@ -343,7 +343,8 @@ def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, w
         _audit(root, agent_root, rec)
         return 3, rec
     # choose again now that no run can be admitted: a run admitted before the marker may have created HOME
-    if "home" in all_targets and (all_targets["home"] / ".git").exists():  # same refusal as before the gate
+    h = all_targets.get("home")
+    if h is not None and h.is_dir() and not h.is_symlink() and (h / ".git").exists():  # same refusal as before the gate
         rec.update(result="refused", error="home/ holds a git store; rename that store before resetting the HOME")
         _audit(root, agent_root, rec)
         return 3, rec
@@ -354,8 +355,7 @@ def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, w
         # host) is void
         for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
             (state / name).unlink(missing_ok=True)
-        if not home_only:
-            agent_env.ensure_dirs(agent_root)
+        # the directories are made again by the next prepare (in whatever layout it uses)
         if sdir is not None and "home" in all_targets and not sdir.is_symlink():
             rec["home_generation"] = agent_env.bump_home_generation(sdir)
         rec.update(result="ok", removed_top_entries={}, note="nothing to clear")

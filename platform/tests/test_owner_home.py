@@ -206,6 +206,25 @@ class Reset(unittest.TestCase):
             import shutil
             shutil.rmtree(self.o / "home" / ".git")
 
+    def test_finish_leaves_a_home_git_store_alone(self):
+        import importlib
+        os.environ["OWNER_DATA_ROOT"] = str(self.t)
+        try:
+            import owner_helper
+            oh = importlib.reload(owner_helper)
+            import shutil
+            shutil.rmtree(self.o / "home")
+            (self.o / "home" / ".git").mkdir(parents=True)
+            (self.o / "home" / ".npm").mkdir()
+            (self.o / "home" / ".npm" / "tracked").write_bytes(b"x" * 50_000)
+            fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "task": "t1",
+                                "home_quota_bytes": 10}, b"")
+            self.assertTrue(fin["ok"], fin)
+            self.assertTrue((self.o / "home" / ".npm" / "tracked").is_file())
+            self.assertNotIn("home_bytes", fin)
+        finally:
+            os.environ.pop("OWNER_DATA_ROOT", None)
+
     def test_legacy_home_store_is_never_cleared(self):
         import shutil
         shutil.rmtree(self.o / "home")
