@@ -185,7 +185,12 @@ def _init_calls(cfg):
     s._push_env = lambda force=False: None
     s._initialize()
     return calls
-assert "PUSH_GITCONFIG" in _init_calls({}), "default must keep pushing"
+_saved_pg = os.environ.pop("AGENT_SANDBOX_PUSH_GITCONFIG", None)  # the default case must not read the caller's env
+try:
+    assert "PUSH_GITCONFIG" in _init_calls({}), "default must keep pushing"
+finally:
+    if _saved_pg is not None:
+        os.environ["AGENT_SANDBOX_PUSH_GITCONFIG"] = _saved_pg
 assert "PUSH_GITCONFIG" in _init_calls({"agent_sandbox_push_gitconfig": "true"})
 off = _init_calls({"agent_sandbox_push_gitconfig": "false"})
 assert "PUSH_GITCONFIG" not in off and not any("gitconfig" in c for c in off), off

@@ -103,6 +103,175 @@ class SharedRoot(unittest.TestCase):
         self.assertIn(".npm", caches)
 
 
+    def test_snapshot_covers_the_shared_home_and_area(self):
+        agent_env.ensure_dirs(self.o)
+        h = agent_env.ensure_home(self.o, self.s)
+        sh = agent_env.ensure_shared(self.o, self.s)
+        dirs = agent_env.snapshot_dirs(self.o, self.s)
+        self.assertEqual(dirs, [str(self.o / "env"), str(sh), str(h)])
+        self.assertNotIn(str(self.o / "shared"), dirs)  # the unused local one
+        ex = agent_env.snapshot_excludes(self.o, self.s)
+        self.assertIn(str(h / ".npm"), ex)
+        self.assertNotIn(str(self.o / "home" / ".npm"), ex)
+        # a link planted in place of the shared owner dir: only env/ is taken
+        s2 = agent_env.shared_owner_dir(self.shared, "owners/agent/dev-x")
+        s2.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(self.t, s2)
+        self.assertEqual(agent_env.snapshot_dirs(self.o, s2), [str(self.o / "env")])
+
+    def test_unwritable_mount_point_parent_leaves_the_cache_out(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        h = agent_env.ensure_home(self.o, self.s)
+        (h / ".local").mkdir()
+        os.chmod(h / ".local", 0o555)
+        try:
+            caches = agent_env.home_cache_dirs(self.o, h)
+        finally:
+            os.chmod(h / ".local", 0o755)
+        self.assertNotIn(".local/share/pnpm/store", caches)
+        self.assertIn(".cache", caches)
+
+    def test_local_caches_count_towards_the_quota_and_are_pruned(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        caches = agent_env.home_cache_dirs(self.o, h)
+        (pathlib.Path(caches[".npm"]) / "blob").write_bytes(b"x" * 50_000)
+        (h / "login").write_text("keep")
+        r = agent_env.post_home(h, 20_000, self.o)
+        self.assertGreater(r["bytes"], 50_000)
+        self.assertGreaterEqual(r["pruned_bytes"], 50_000)
+        self.assertFalse((pathlib.Path(caches[".npm"]) / "blob").exists())
+        self.assertTrue((h / "login").is_file())
+
+    def test_prune_never_follows_a_swapped_intermediate_component(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        victim = self.t / "victim"
+        (victim / "cache").mkdir(parents=True)
+        (victim / "cache" / "keep").write_text("x")
+        # what a racing sandbox leaves after the check: ~/.yarn swapped for a link to somewhere else
+        os.symlink(victim, h / ".yarn")
+        real = agent_env._linked_component
+        agent_env._linked_component = lambda base, rel: None  # the check passed before the swap
+        try:
+            agent_env.prune_home_caches(h)
+        finally:
+            agent_env._linked_component = real
+        self.assertTrue((victim / "cache" / "keep").is_file())
+        # a link inside the cache tree is unlinked, never followed
+        (h / ".cache" / "sub").mkdir(parents=True)
+        os.symlink(victim, h / ".cache" / "sub" / "out")
+        agent_env.prune_home_caches(h)
+        self.assertFalse((h / ".cache").exists())
+        self.assertTrue((victim / "cache" / "keep").is_file())
+
+    def test_usage_record_of_an_older_home_generation_is_ignored(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        (h / "cfg").write_bytes(b"x" * 1000)
+        agent_env.post_home(h, 10, self.o, agent_env.home_generation(self.s))
+        self.assertTrue(agent_env.home_mount_mode(h, 10, self.o, agent_env.home_generation(self.s))[0])
+        agent_env.bump_home_generation(self.s)  # a reset of the shared HOME, e.g. on another host
+        self.assertFalse(agent_env.home_mount_mode(h, 10, self.o, agent_env.home_generation(self.s))[0])
+
+
+    def test_fixown_walks_the_shared_home_and_area(self):
+        sys.path.insert(0, str(PLAT))
+        import sys_helper
+        agent_env.ensure_dirs(self.o)
+        agent_env.ensure_home(self.o, self.s)
+        agent_env.ensure_shared(self.o, self.s)
+        (self.s / "shared" / "root-made").mkdir()
+        old = sys_helper.AGENT_DATA, sys_helper.UID
+        sys_helper.AGENT_DATA, sys_helper.UID = str(self.local), os.getuid()
+        try:
+            seen = {}
+
+            def spy(*a, **kw):
+                seen.setdefault("tops", []).append(a[0])
+                return real(*a, **kw)
+            real = os.fwalk
+            with mock.patch.object(sys_helper.os, "fwalk", spy):
+                self.assertTrue(sys_helper.op_fixown({"owner": "agent:dev-a"}, shared_base=str(self.s))["ok"])
+        finally:
+            sys_helper.AGENT_DATA, sys_helper.UID = old
+        self.assertIn(str(self.s / "shared"), seen["tops"])
+        self.assertIn(str(self.s / "home"), seen["tops"])
+        self.assertIn(str(self.o / "env"), seen["tops"])
+        self.assertNotIn(str(self.o / "shared"), seen["tops"])
+
+
+class SharedReset(unittest.TestCase):
+    """reset with a shared root: canonical shared path, cross-host gate, generation."""
+
+    def setUp(self):
+        self.t = pathlib.Path(tempfile.mkdtemp())
+        self.data, self.jfs = self.t / "data", self.t / "jfs"
+        self.env = mock.patch.dict(os.environ, {"SCHEDULER_AGENT_DATA_ROOT": str(self.data),
+                                                "OWNER_SHARED_DATA_ROOT": str(self.jfs)})
+        self.env.start()
+        sys.modules.pop("agent_reset", None)
+        self.ar = importlib.import_module("agent_reset")
+        import cold_store
+        self.cs, self._real = cold_store, cold_store.snapshot_paths
+        self.snaps = []
+        cold_store.snapshot_paths = lambda cfg, who, paths, **kw: (self.snaps.append(list(paths)),
+                                                                   {"ok": True, "snapshot_id": "s1"})[1]
+        self.cfg = self.t / "restic.json"
+        self.cfg.write_text("{}")
+
+    def tearDown(self):
+        self.cs.snapshot_paths = self._real
+        self.env.stop()
+
+    def _shared_owner(self, agent):
+        s = agent_env.shared_owner_dir(self.jfs, f"owners/agent/{agent}")
+        agent_env.ensure_home(pathlib.Path("/nonexistent"), s)
+        agent_env.ensure_shared(pathlib.Path("/nonexistent"), s)
+        (s / "home" / ".gitconfig").write_text("[broken")
+        (s / "shared" / "handoff").write_text("h")
+        return s
+
+    def test_legacy_local_layout_clears_the_canonical_shared_dirs(self):
+        legacy = self.data / "dev-a"  # an Agent not migrated to owners/agent/<id> yet
+        agent_env.ensure_dirs(legacy)
+        s = self._shared_owner("dev-a")
+        rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0, rec)
+        self.assertEqual(rec["shared_root"], str(s))
+        self.assertEqual(list((s / "home").iterdir()), [])
+        self.assertEqual(list((s / "shared").iterdir()), [])
+
+    def test_card_admitted_on_another_host_blocks_the_reset(self):
+        o = self.data / "owners" / "agent" / "dev-a"
+        agent_env.ensure_dirs(o)
+        s = self._shared_owner("dev-a")
+        st = agent_env.shared_state(s)
+        (st / "cards").mkdir()
+        (st / "cards" / "c9-abcd").write_text("{}")  # registered by prepare on host A
+        rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 3, rec)
+        self.assertEqual(rec["cards_in_flight"], ["c9-abcd"])
+        self.assertTrue((s / "home" / ".gitconfig").is_file())
+        self.assertFalse((st / "resetting").exists())  # the marker is withdrawn again
+
+    def test_reset_bumps_the_home_generation(self):
+        o = self.data / "owners" / "agent" / "dev-a"
+        agent_env.ensure_dirs(o)
+        s = self._shared_owner("dev-a")
+        g0 = agent_env.home_generation(s)
+        rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                home_only=True)
+        self.assertEqual(rc, 0, rec)
+        self.assertNotEqual(agent_env.home_generation(s), g0)
+
+    def test_nothing_to_clear_succeeds_without_a_snapshot(self):
+        o = self.data / "owners" / "agent" / "dev-b"
+        agent_env.ensure_dirs(o)
+        rc, rec = self.ar.reset("dev-b", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                home_only=True)
+        self.assertEqual(rc, 0, rec)
+        self.assertEqual(self.snaps, [])
+
+
 class HelperPrepare(unittest.TestCase):
     def _helper(self, data: pathlib.Path, shared: str):
         env = {"OWNER_DATA_ROOT": str(data), "OWNER_SHARED_DATA_ROOT": shared}
@@ -126,6 +295,59 @@ class HelperPrepare(unittest.TestCase):
         fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1", "task": "t1"}, b"")
         self.assertTrue(fin.get("ok"), fin)
         self.assertTrue((data / "owners" / "agent" / "dev-a" / "env-state" / "home-usage.json").is_file())
+
+    def test_prepare_on_one_host_waits_for_a_reset_on_another(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared = t / "data", t / "jfs"
+        data.mkdir()
+        shared.mkdir()
+        oh = self._helper(data, str(shared))
+        s = agent_env.shared_owner_dir(shared, "owners/agent/dev-a")
+        s.mkdir(parents=True)
+        st = agent_env.shared_state(s)
+        (st / "resetting").write_text("{}")  # host B is resetting this owner
+        out = oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                             "agent_env": True, "home": True, "reset_wait_s": 0}, b"")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["status"], "resetting")
+        (st / "resetting").unlink()
+        out = oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                             "agent_env": True, "home": True, "reset_wait_s": 0}, b"")
+        self.assertTrue(out["ok"], out)
+        self.assertTrue((st / "cards" / "c1-abcd").is_file())  # a reset on any host now sees this run
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")
+        self.assertTrue(fin.get("ok"), fin)
+        self.assertFalse((st / "cards" / "c1-abcd").exists())
+
+    def test_platform_repo_config_links_survive_the_sweep(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared = t / "data", t / "jfs"
+        data.mkdir()
+        shared.mkdir()
+        oh = self._helper(data, str(shared))
+        out = oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                             "agent_env": True, "home": True}, b"")
+        h = pathlib.Path(out["home"])
+        (h / ".m2").mkdir()
+        os.symlink("/tmp/.sandbox-repo/settings.xml", h / ".m2" / "settings.xml")
+        os.symlink("/tmp/.sandbox-repo/npmrc", h / ".npmrc")
+        os.symlink("/tmp/elsewhere", h / ".planted")
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1", "link_sweep": True}, b"")
+        self.assertTrue(fin.get("ok"), fin)
+        self.assertTrue((h / ".m2" / "settings.xml").is_symlink())
+        self.assertTrue((h / ".npmrc").is_symlink())
+        self.assertFalse((h / ".planted").is_symlink())  # any other link out is still removed
+
+    def test_store_named_home_refused_with_home(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        oh = self._helper(t, "")
+        out = oh.handle(json.dumps({"op": "prepare", "owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1",
+                                    "base_image": "img:1", "agent_env": True, "home": True,
+                                    "stores": [{"name": "home", "tag": "home"}]}).encode())
+        self.assertFalse(out["ok"])
+        self.assertIn("collides", out["error"])
 
     def test_prepare_without_shared_root_unchanged(self):
         t = pathlib.Path(tempfile.mkdtemp())

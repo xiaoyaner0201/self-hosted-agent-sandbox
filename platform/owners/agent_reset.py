@@ -192,10 +192,20 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
     env, shared = agent_root / "env", agent_root / "shared"
     home = agent_root / agent_env.HOME_DIR
     sroot = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
-    if sroot:  # 0.4.0: HOME and shared area on the shared filesystem (same owners/<kind>/<id> layout)
-        sdir = agent_env.shared_owner_dir(sroot, os.path.relpath(agent_root, root))
+    sdir = None
+    if sroot:  # 0.4.0: HOME and shared area on the shared filesystem, at the owner's canonical owners/<kind>/<id>
+        # (the same path owner_helper.prepare uses, also for an Agent whose local data is still in the legacy layout)
+        sdir = agent_env.shared_owner_dir(sroot, str(who.dir("").relative_to("")))
+        if sdir.is_symlink():
+            rec.update(result="error", error="the owner's shared directory is a link")
+            return 2, rec
         shared, home = sdir / "shared", sdir / agent_env.HOME_DIR
         rec["shared_root"] = str(sdir)
+    elif (home / ".git").exists():
+        # a git store a caller laid out as "home" (Layout(name="home") before 0.3.0): never clear it as a HOME
+        rec.update(result="refused", error="home/ holds a git store; rename that store before resetting the HOME")
+        _audit(root, agent_root, rec)
+        return 3, rec
     # never a planted link: the sweep removes it after the run; clearing through it would empty another directory
     targets = {"home": home} if home_only else {"env": env, "shared": shared, "home": home}
     targets = {n: d for n, d in targets.items() if d.is_dir() and not d.is_symlink()}
@@ -230,21 +240,52 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
         rec.update(result="refused", error="another reset of this owner is running")
         _audit(root, agent_root, rec)
         return 3, rec
+    sstate = None
+    if sdir is not None:
+        if not sdir.is_dir():
+            agent_env._mkdir_owned(sdir)
+        sstate = agent_env.shared_state(sdir)
+        if sstate is None:
+            reset_lock.close()
+            rec.update(result="error", error="the owner's shared state directory is a link")
+            _audit(root, agent_root, rec)
+            return 2, rec
+    shared_lock = None
+    if sstate is not None:
+        # one reset per owner across every host that mounts the shared root
+        shared_lock = open(sstate / "reset.lock", "a")
+        try:
+            fcntl.flock(shared_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            shared_lock.close()
+            reset_lock.close()
+            rec.update(result="refused", error="another reset of this owner is running on another host")
+            _audit(root, agent_root, rec)
+            return 3, rec
     try:
         return _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who,
-                             fp_before, pods_fn, settle_secs, force, targets, home_only)
+                             fp_before, pods_fn, settle_secs, force, targets, home_only, sdir, sstate)
     finally:
+        if shared_lock is not None:
+            shared_lock.close()
         reset_lock.close()
 
 
 def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by, is_agent, who, fp_before,
-                  pods_fn, settle_secs, force, targets, home_only):
+                  pods_fn, settle_secs, force, targets, home_only, sdir=None, sstate=None):
     marker = state / RESET_MARKER
+    markers = [marker]
     # Publish the marker under the gate lock owner_helper.prepare takes for its check + card registration:
     # after this, a prepare either registered its card before (seen below as in flight) or sees the marker.
-    with open(state / "gate.lock", "a") as gate:
-        fcntl.flock(gate, fcntl.LOCK_EX)
-        marker.write_text(json.dumps({"t": _now(), "by": by, "pid": os.getpid()}))
+    # With a shared data root the same is done under the shared gate, which prepare on every host takes too.
+    gates = [state] + ([sstate] if sstate is not None else [])
+    for g in gates:
+        with open(g / "gate.lock", "a") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            m = g / RESET_MARKER
+            m.write_text(json.dumps({"t": _now(), "by": by, "pid": os.getpid()}))
+            if m not in markers:
+                markers.append(m)
     try:
         time.sleep(settle_secs)  # a launcher that read the marker just before it appeared has created its Pod by now
         pods = pods_fn(agent)
@@ -254,11 +295,17 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
         cards_dir = agent_root / "cards"
         in_flight = sorted(x.name for x in cards_dir.iterdir() if (x / "env-gate-passed").exists()) \
             if cards_dir.is_dir() else []
+        if sstate is not None and (sstate / "cards").is_dir():  # runs admitted on any host
+            in_flight = sorted(set(in_flight) | {x.name for x in (sstate / "cards").iterdir()})
         rec["cards_in_flight"] = in_flight
         if pods or (in_flight and not force):
             rec.update(result="refused", error="sandbox running or card in flight", running_pods=pods)
             _audit(root, agent_root, rec)
             return 3, rec
+        if not targets:  # nothing there to clear (e.g. HOME never created, or a planted link the sweep removes)
+            rec.update(result="ok", removed_top_entries={}, note="nothing to clear")
+            _audit(root, agent_root, rec)
+            return 0, rec
         if not cfg_path or not os.path.exists(cfg_path):
             rec.update(result="refused", error="no restic config: will not clear without a forensic snapshot")
             _audit(root, agent_root, rec)
@@ -282,6 +329,9 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
                            "data_added": snap.get("data_added"), "tag": "kind:agent-env-reset"}
 
         removed = {n: _empty_dir(d) for n, d in targets.items()}
+        if sdir is not None and "home" in targets:
+            # every host's HOME usage record now describes a HOME that no longer exists
+            rec["home_generation"] = agent_env.bump_home_generation(sdir)
         for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
             (state / name).unlink(missing_ok=True)
         if not home_only:
@@ -298,7 +348,8 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
         _audit(root, agent_root, rec)
         return 0, rec
     finally:
-        marker.unlink(missing_ok=True)
+        for m in reversed(markers):
+            m.unlink(missing_ok=True)
 
 
 def _git(repo: pathlib.Path, *a: str, check: bool = True):

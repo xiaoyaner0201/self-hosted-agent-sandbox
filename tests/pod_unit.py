@@ -412,9 +412,12 @@ class PodDriverTests(unittest.TestCase):
         self.assertEqual(spec["tolerations"], [tol])
 
     def test_bad_placement_refused(self):
-        for sel in ({"a b": "x"}, {"k": "bad value!"}, {"k": 1}):
+        for sel in ({"a b": "x"}, {"k": "bad value!"}, {"k": 1}, {"a..b/host": "b"}, {"a-.b/host": "b"},
+                    {"-a.b/host": "b"}, {"/host": "b"}, {("a" * 64) + ".b/host": "b"}):
             with self.assertRaises(ValueError):
                 SandboxSpec(image="img", node_selector=sel)
+        for ok in ({"a.b/host": "b"}, {"host": "b"}, {"x-1.example.com/n_a.me": ""}):
+            SandboxSpec(image="img", node_selector=ok)
         for tol in ({"key": "k", "command": "x"}, "NoSchedule"):
             with self.assertRaises(ValueError):
                 SandboxSpec(image="img", tolerations=(tol,))

@@ -25,7 +25,19 @@ SECRET_ENV_GLOBS = ("*_TOKEN", "*TOKEN", "*_KEY", "*_KEYS", "*_SECRET", "*SECRET
 _LABEL_VALUE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DNS_RE = re.compile(r"[^a-z0-9-]+")
 _PATH_TYPES = ("Directory", "DirectoryOrCreate", "File", "FileOrCreate", "")
-_SEL_KEY_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?/)?[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
+# label key: [DNS subdomain prefix "/"] name. The prefix is dot-separated DNS labels (each 1-63, no leading/trailing
+# "-"), 253 characters at most; checked by _sel_key_ok.
+_SEL_PREFIX_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SEL_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
+
+
+def _sel_key_ok(k: str) -> bool:
+    prefix, slash, name = k.rpartition("/")
+    if slash and (not prefix or len(prefix) > 253
+                  or not all(_SEL_PREFIX_LABEL_RE.fullmatch(p) for p in prefix.split("."))):
+        return False
+    return bool(_SEL_NAME_RE.fullmatch(name))
+
 _SEL_VALUE_RE = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?")
 _TOLERATION_KEYS = frozenset({"key", "operator", "value", "effect", "tolerationSeconds"})
 
@@ -159,7 +171,7 @@ class SandboxSpec:
         if len(names) != len(set(names)):
             raise ValueError("mount names must be unique")
         for k, v in self.node_selector.items():
-            if not (isinstance(k, str) and isinstance(v, str) and _SEL_KEY_RE.fullmatch(k)
+            if not (isinstance(k, str) and isinstance(v, str) and _sel_key_ok(k)
                     and _SEL_VALUE_RE.fullmatch(v)):
                 raise ValueError(f"bad node_selector entry {k!r}: {v!r}")
         for t in self.tolerations:

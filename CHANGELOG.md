@@ -16,6 +16,21 @@ JuiceFS), so the owner can run on any host and still see them; everything rebuil
   shared area.
 - SDK `SandboxSpec.node_selector` / `tolerations`: rendered verbatim into the Pod (validated label syntax, known
   toleration keys only). Which node is the caller's decision; the SDK has no placement policy.
+- Several hosts, one owner: a reset on any host and a prepare on any other are serialized through
+  `<shared root>/owners/<kind>/<id>/.owner-state/` (never mounted into a sandbox): the reset marker and gate lock are
+  published there too, `prepare` registers its run there, and `reset` refuses while a run admitted on any host is in
+  flight. A reset of the shared HOME bumps its generation, so a usage record another host made before it is ignored.
+- With a shared root, the environment snapshot takes HOME and the shared area from the shared root (env/ stays local),
+  `sys_helper fixown` repairs them there, and the end-of-run link sweep covers the shared owner directory too.
+- The host-local HOME caches count towards the HOME quota and are pruned with it. Pruning removes by directory
+  descriptors opened without following links, so a cache path swapped for a link by a running sandbox is never
+  followed (also for the local HOME).
+- `reset` uses the owner's canonical `owners/<kind>/<id>` on the shared root also for an Agent still in the legacy
+  local layout; it succeeds without a snapshot when there is nothing to clear; it refuses to clear a `home/` holding a
+  git store, and `prepare` with `home` refuses a store named `home`.
+- The links `agent-env repo-config` plants in HOME (`/tmp/.sandbox-repo/settings.xml`, `/tmp/.sandbox-repo/npmrc`)
+  are kept by the end-of-run link sweep (exact targets only).
+- SDK: `node_selector` key prefixes are validated label by label (Kubernetes DNS subdomain rules).
 - Not for env volumes, dependency caches, git stores or run directories: on a network filesystem whose every metadata
   write is a database round trip they are orders of magnitude slower (measured: 10k small files 0.5 s -> ~28 min,
   `git clone` of 9.6k files 1.5 s -> ~28 min).

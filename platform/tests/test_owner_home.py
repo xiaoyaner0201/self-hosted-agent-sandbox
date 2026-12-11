@@ -168,6 +168,17 @@ class Reset(unittest.TestCase):
         self.assertEqual(rc, 4)
         self.assertTrue((self.o / "home" / ".gitconfig").exists())
 
+    def test_legacy_home_store_is_never_cleared(self):
+        import shutil
+        shutil.rmtree(self.o / "home")
+        (self.o / "home" / ".git").mkdir(parents=True)
+        (self.o / "home" / "unit.md").write_text("store")
+        for home_only in (True, False):
+            rc, rec = agent_reset.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                        home_only=home_only)
+            self.assertEqual(rc, 3, rec)
+            self.assertTrue((self.o / "home" / "unit.md").is_file())
+
     def test_never_clears_through_a_link(self):
         victim = self.t / "victim"
         victim.mkdir()
