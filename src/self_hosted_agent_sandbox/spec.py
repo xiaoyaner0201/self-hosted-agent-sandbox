@@ -25,6 +25,9 @@ SECRET_ENV_GLOBS = ("*_TOKEN", "*TOKEN", "*_KEY", "*_KEYS", "*_SECRET", "*SECRET
 _LABEL_VALUE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DNS_RE = re.compile(r"[^a-z0-9-]+")
 _PATH_TYPES = ("Directory", "DirectoryOrCreate", "File", "FileOrCreate", "")
+_SEL_KEY_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?/)?[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
+_SEL_VALUE_RE = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?")
+_TOLERATION_KEYS = frozenset({"key", "operator", "value", "effect", "tolerationSeconds"})
 
 
 class AdmissionTimeout(RuntimeError):
@@ -135,6 +138,10 @@ class SandboxSpec:
     apparmor: str = ""                    # appArmorProfile.type; "" = leave out
     omit_fs_group: bool = False           # leave fsGroup out (an fsGroup makes emptyDirs setgid)
     readiness_probe: dict = field(default_factory=dict)  # container readinessProbe, verbatim
+    # Placement (0.5.0rc6): which node(s) may run this Pod. The caller decides which host (e.g. its own stickiness
+    # policy); the SDK only renders. node_selector: label -> value; tolerations: verbatim Kubernetes tolerations.
+    node_selector: dict = field(default_factory=dict)
+    tolerations: tuple = ()
 
     def __post_init__(self):
         if not self.image:
@@ -151,6 +158,13 @@ class SandboxSpec:
         names = [m.name for m in self.mounts if m.name]
         if len(names) != len(set(names)):
             raise ValueError("mount names must be unique")
+        for k, v in self.node_selector.items():
+            if not (isinstance(k, str) and isinstance(v, str) and _SEL_KEY_RE.fullmatch(k)
+                    and _SEL_VALUE_RE.fullmatch(v)):
+                raise ValueError(f"bad node_selector entry {k!r}: {v!r}")
+        for t in self.tolerations:
+            if not isinstance(t, dict) or not set(t) <= _TOLERATION_KEYS:
+                raise ValueError(f"bad toleration {t!r}")
         bad = self.refused_env()
         if bad:
             raise ValueError(f"credential-like env names refused (list them in secret_env to allow): {bad}")
@@ -262,6 +276,10 @@ def pod_manifest(spec: SandboxSpec, *, name: str, namespace: str, labels: dict,
         pod_spec["activeDeadlineSeconds"] = int(spec.active_deadline_s)
     if spec.termination_grace_s is not None:
         pod_spec["terminationGracePeriodSeconds"] = int(spec.termination_grace_s)
+    if spec.node_selector:
+        pod_spec["nodeSelector"] = dict(spec.node_selector)
+    if spec.tolerations:
+        pod_spec["tolerations"] = [dict(t) for t in spec.tolerations]
     pod_spec["containers"] = [container]
     pod_spec["volumes"] = volumes
     return {"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": pod_spec}

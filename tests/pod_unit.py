@@ -401,6 +401,24 @@ class PodDriverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.spec(add_caps=("setuid; rm",))
 
+    def test_placement_renders_only_when_set(self):
+        base = pod_manifest(SandboxSpec(image="img"), name="n", namespace="ns", labels={})["spec"]
+        self.assertNotIn("nodeSelector", base)
+        self.assertNotIn("tolerations", base)
+        tol = {"key": "example.com/host", "operator": "Equal", "value": "b", "effect": "NoSchedule"}
+        s = SandboxSpec(image="img", node_selector={"example.com/host": "b"}, tolerations=(tol,))
+        spec = pod_manifest(s, name="n", namespace="ns", labels={})["spec"]
+        self.assertEqual(spec["nodeSelector"], {"example.com/host": "b"})
+        self.assertEqual(spec["tolerations"], [tol])
+
+    def test_bad_placement_refused(self):
+        for sel in ({"a b": "x"}, {"k": "bad value!"}, {"k": 1}):
+            with self.assertRaises(ValueError):
+                SandboxSpec(image="img", node_selector=sel)
+        for tol in ({"key": "k", "command": "x"}, "NoSchedule"):
+            with self.assertRaises(ValueError):
+                SandboxSpec(image="img", tolerations=(tol,))
+
     def test_shell_is_configurable_for_images_without_bash(self):
         sb = self.open(config=dict(self.cfg, agent_sandbox_shell="sh"))
         sb.execute("true")

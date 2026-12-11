@@ -72,6 +72,10 @@ import owner as owner_mod  # noqa: E402
 DATA_ROOT = pathlib.Path(os.environ.get("OWNER_DATA_ROOT", "/srv/owner-data"))
 SYS_SOCK = os.environ.get("OWNER_SYS_HELPER", "")
 RESTIC_CONFIG = os.environ.get("OWNER_RESTIC_CONFIG", "")
+# 0.4.0: a data root every sandbox host mounts (e.g. a JuiceFS volume), as mounted here = its host path. When set, the
+# owner's HOME and shared area live under <OWNER_SHARED_DATA_ROOT>/owners/<kind>/<id>/ instead of next to env/; the
+# caches inside HOME stay on this host (home_caches in the prepare answer). Empty = everything on this host's disk.
+SHARED_DATA_ROOT = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
 PAYLOAD_MAX = int(os.environ.get("OWNER_PAYLOAD_MAX", str(8 * 2**20)))
 UID = 10000
 
@@ -166,6 +170,18 @@ def _owner_dir(o: owner_mod.Owner, create: bool) -> pathlib.Path:
     return d
 
 
+def _shared_dir(o: owner_mod.Owner) -> pathlib.Path | None:
+    """The owner's directory under OWNER_SHARED_DATA_ROOT (same owners/<kind>/<id> layout), or None when unset."""
+    if not SHARED_DATA_ROOT:
+        return None
+    import agent_env
+    d = agent_env.shared_owner_dir(SHARED_DATA_ROOT, str(o.dir("").relative_to("")))
+    real, root = os.path.realpath(d.parent), os.path.realpath(SHARED_DATA_ROOT)
+    if not (real + "/").startswith(root.rstrip("/") + "/"):
+        raise Bad("shared owner dir outside the shared data root")
+    return d
+
+
 def _chown_tree(root: pathlib.Path) -> None:
     for p in [root, *root.rglob("*")]:
         try:
@@ -252,6 +268,12 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     if agent_env_on:
         import agent_env
         env_dir, shared_dir = agent_env.ensure_dirs(odir)
+        sdir = _shared_dir(o)
+        if sdir is not None:
+            sh = agent_env.ensure_shared(odir, sdir)
+            if sh is None:
+                raise Bad("the owner's shared directory is a link")
+            shared_dir = sh
         guard = agent_env.guard_scan(env_dir, guard_mode, _names(req, "protect", NAME_RE), _names(req, "image_prefixes", PREFIX_RE))
         if guard["shadowing"]:
             log("agent_env_guard", **guard)
@@ -274,11 +296,13 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         out["card_cache"] = str(cc)
         # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)
         if home_on:
-            home = agent_env.ensure_home(odir)
+            home = agent_env.ensure_home(odir, sdir)
             if home is not None:
-                h_ro, h_reason = agent_env.home_mount_mode(home, home_quota)
+                h_ro, h_reason = agent_env.home_mount_mode(home, home_quota, odir)
                 agent_env.write_readonly_marker(home, h_ro, h_reason)
                 out.update(home=str(home), home_readonly=h_ro, home_readonly_reason=h_reason)
+                if sdir is not None:  # caches stay on this host, mounted over the same paths inside HOME
+                    out["home_caches"] = agent_env.home_cache_dirs(odir)
             else:
                 log("owner_home_link", note="home/ is a link: this run gets a per-run HOME")
 
@@ -458,9 +482,10 @@ def op_finish(req: dict, payload: bytes) -> dict:
             post = agent_env.post_card(envp, card_started, quota)
             log("agent_env_post", **post)
             done["env_bytes"] = post.get("bytes")
-            home = odir / agent_env.HOME_DIR
+            sdir = _shared_dir(o)
+            home = (sdir if sdir is not None else odir) / agent_env.HOME_DIR
             if home.is_dir() and not home.is_symlink():
-                ph = agent_env.post_home(home, home_quota)
+                ph = agent_env.post_home(home, home_quota, odir)
                 log("agent_home_post", **ph)
                 done["home_bytes"] = ph.get("bytes")
             cfg = _restic_cfg()

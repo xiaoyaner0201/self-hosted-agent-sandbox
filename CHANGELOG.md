@@ -1,5 +1,25 @@
 # Changelog
 
+## platform 0.4.0 / SDK 0.5.0rc6 — shared data root, Pod placement
+
+An owner's HOME and shared area can live on a filesystem every sandbox host mounts (a network filesystem such as
+JuiceFS), so the owner can run on any host and still see them; everything rebuildable stays on the host's own disk.
+
+- `owner_helper.py`: `OWNER_SHARED_DATA_ROOT` (unset = unchanged). `prepare` then answers `home` and `shared` under
+  `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for every `HOME_CACHE_DIRS`
+  entry, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. The caller mounts them over the
+  same paths inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no variable to redirect).
+  `finish` measures the shared HOME; its usage record stays in the local `env-state/`.
+- `owners/agent_env.py`: `ensure_home(owner_root, shared_root=None)`, `ensure_shared`, `home_cache_dirs`,
+  `shared_owner_dir`; `home_mount_mode` / `post_home` take the local state root. Never through a planted link.
+- `owners/agent_reset.py`: with `OWNER_SHARED_DATA_ROOT` set, `reset` / `--home-only` clear the shared HOME and
+  shared area.
+- SDK `SandboxSpec.node_selector` / `tolerations`: rendered verbatim into the Pod (validated label syntax, known
+  toleration keys only). Which node is the caller's decision; the SDK has no placement policy.
+- Not for env volumes, dependency caches, git stores or run directories: on a network filesystem whose every metadata
+  write is a database round trip they are orders of magnitude slower (measured: 10k small files 0.5 s -> ~28 min,
+  `git clone` of 9.6k files 1.5 s -> ~28 min).
+
 ## platform 0.3.0 / SDK 0.5.0rc5 — persistent per-owner HOME
 
 An owner can keep its sandbox HOME across runs, shared live by its concurrent runs, so tools that keep configuration

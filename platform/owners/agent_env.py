@@ -257,31 +257,80 @@ HOME_CACHE_DIRS = (".cache", ".npm", ".yarn/cache", ".pnpm-store", ".local/share
 HOME_QUOTA_DEFAULT = 2 * 2**30
 
 
-def ensure_home(owner_root: pathlib.Path) -> pathlib.Path | None:
-    """The owner's persistent HOME (created, owned by the sandbox uid); None when a link was planted in its place
-    (never mkdir/chown through it: ``link_sweep`` removes it after the run, the caller falls back to a per-run HOME)."""
-    h = owner_root / HOME_DIR
-    if h.is_symlink():
+def _mkdir_owned(d: pathlib.Path) -> pathlib.Path | None:
+    """mkdir -p + chown to the sandbox uid; None when d (or a component below its parent) is a planted link."""
+    if d.is_symlink():
         return None
-    h.mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
     try:
-        os.chown(h, UID, GID, follow_symlinks=False)
+        os.chown(d, UID, GID, follow_symlinks=False)
     except OSError:
         pass
-    return h
+    return d
 
 
-def _home_usage_file(home: pathlib.Path) -> pathlib.Path:
-    d = home.parent / "env-state"
+def ensure_home(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> pathlib.Path | None:
+    """The owner's persistent HOME (created, owned by the sandbox uid); None when a link was planted in its place
+    (never mkdir/chown through it: ``link_sweep`` removes it after the run, the caller falls back to a per-run HOME).
+
+    ``shared_root`` (0.4.0): the owner's directory on a filesystem every sandbox host mounts (e.g. a JuiceFS volume);
+    HOME then lives there instead of next to env/ on this host's disk, so a run on another host sees it. Its
+    rebuildable caches never go there: see :func:`home_cache_dirs`."""
+    base = shared_root if shared_root is not None else owner_root
+    if base.is_symlink():
+        return None
+    return _mkdir_owned(base / HOME_DIR)
+
+
+# Local caches under a shared HOME: one directory per HOME_CACHE_DIRS entry on this host's disk, mounted over the same
+# path inside HOME (a bind sub-mount, not an environment variable: many tools write ~/.cache/<tool> with no variable to
+# redirect them). Rebuildable, so another host simply starts empty.
+HOME_CACHE_LOCAL = "home-cache"
+
+
+def home_cache_dirs(owner_root: pathlib.Path) -> dict[str, str]:
+    """{path inside HOME: host dir} for every HOME_CACHE_DIRS entry, created on this host and owned by the sandbox uid
+    (a kubelet DirectoryOrCreate would make them root-owned). Entries whose host dir is a planted link are left out."""
+    root = owner_root / HOME_CACHE_LOCAL
+    if _mkdir_owned(root) is None:
+        return {}
+    out = {}
+    for rel in HOME_CACHE_DIRS:
+        d = root / rel.replace("/", "__")
+        if _mkdir_owned(d) is not None:
+            out[rel] = str(d)
+    return out
+
+
+def ensure_shared(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> pathlib.Path | None:
+    """The owner's shared area: next to env/ (default) or under ``shared_root`` (0.4.0). None for a planted link."""
+    if shared_root is None:
+        return owner_root / "shared"
+    if shared_root.is_symlink():
+        return None
+    _mkdir_owned(shared_root)
+    return _mkdir_owned(shared_root / "shared")
+
+
+def shared_owner_dir(shared_data_root: str | os.PathLike, owner_rel: str) -> pathlib.Path:
+    """<shared data root>/<owner's path relative to its local data root> (same owners/<kind>/<id> layout)."""
+    rel = pathlib.PurePosixPath(owner_rel)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ValueError(f"bad owner path {owner_rel!r}")
+    return pathlib.Path(shared_data_root) / rel
+
+
+def _home_usage_file(home: pathlib.Path, state_root: pathlib.Path | None = None) -> pathlib.Path:
+    d = (state_root if state_root is not None else home.parent) / "env-state"
     d.mkdir(parents=True, exist_ok=True)
     return d / "home-usage.json"
 
 
-def home_mount_mode(home: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
+def home_mount_mode(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | None = None) -> tuple[bool, str]:
     """(readonly, reason) for the next sandbox, from the usage the last finisher recorded (outside home/, so a run
     cannot forge it). The reason is also written into home/.readonly by ``write_readonly_marker``."""
     try:
-        u = json.loads(_home_usage_file(home).read_text())
+        u = json.loads(_home_usage_file(home, state_root).read_text())
     except (OSError, ValueError):
         u = {}
     if quota_bytes and u.get("bytes", 0) > quota_bytes:
@@ -303,7 +352,7 @@ def prune_home_caches(home: pathlib.Path) -> int:
     return freed
 
 
-def post_home(home: pathlib.Path, quota_bytes: int) -> dict:
+def post_home(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | None = None) -> dict:
     """After the run: measure HOME, prune its caches if over quota, record usage for the next ``home_mount_mode``."""
     used = du_bytes(home)
     res: dict = {"bytes": used}
@@ -311,7 +360,7 @@ def post_home(home: pathlib.Path, quota_bytes: int) -> dict:
         res["pruned_bytes"] = prune_home_caches(home)
         used = du_bytes(home)
         res["bytes_after_prune"] = used
-    _home_usage_file(home).write_text(json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()}))
+    _home_usage_file(home, state_root).write_text(json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()}))
     res["next_readonly"] = bool(quota_bytes and used > quota_bytes)
     return res
 

@@ -35,6 +35,7 @@ GATES = [
     ("platform/test_owner_slots", ["platform/tests/test_owner_slots.py"], False),
     ("platform/test_link_sweep", ["platform/tests/test_link_sweep.py"], False),
     ("platform/test_owner_home", ["platform/tests/test_owner_home.py"], False),
+    ("platform/test_owner_shared_root", ["platform/tests/test_owner_shared_root.py"], False),
     ("platform/test_pack", ["tools/test_pack.py"], False),
 ]
 

@@ -191,6 +191,11 @@ def reset(agent: str, dry_run: bool, by: str, reason: str, restic_cfg_path: str 
     is_agent = who.kind == owner_mod.AGENT
     env, shared = agent_root / "env", agent_root / "shared"
     home = agent_root / agent_env.HOME_DIR
+    sroot = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
+    if sroot:  # 0.4.0: HOME and shared area on the shared filesystem (same owners/<kind>/<id> layout)
+        sdir = agent_env.shared_owner_dir(sroot, os.path.relpath(agent_root, root))
+        shared, home = sdir / "shared", sdir / agent_env.HOME_DIR
+        rec["shared_root"] = str(sdir)
     # never a planted link: the sweep removes it after the run; clearing through it would empty another directory
     targets = {"home": home} if home_only else {"env": env, "shared": shared, "home": home}
     targets = {n: d for n, d in targets.items() if d.is_dir() and not d.is_symlink()}
