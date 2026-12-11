@@ -456,6 +456,7 @@ class AgentEnvVenvLease(unittest.TestCase):
                 errors.append(exc)
         with unittest.mock.patch.dict(os.environ, env):
             t = threading.Thread(target=work, daemon=True)
+            self._thread = t
             t.start()
             t.join(2)
         if errors:
@@ -572,8 +573,15 @@ class AgentEnvVenvLease(unittest.TestCase):
         other = mod.Lease("python")
         other.acquire()
         env = {"AGENT_ENV_HELD": "python", mod._lease_var("python"): gone.me}
-        self.assertFalse(self._repair(mod, env), "stale variables must not bypass another holder's lease")
-        other.release()
+        # The repair keeps waiting for the lease after _repair gives up on it; once `other` releases, it takes the lease
+        # and, finishing, writes the variables it saw back into os.environ. Let it finish here, inside a snapshot of
+        # os.environ, so nothing of it reaches the next test (it made test_parent_waits... and
+        # test_venv_repair_reuses... flaky on slower machines).
+        with unittest.mock.patch.dict(os.environ, {}):
+            self.assertFalse(self._repair(mod, env), "stale variables must not bypass another holder's lease")
+            other.release()
+            self._thread.join(10)
+            self.assertFalse(self._thread.is_alive(), "the waiting repair finishes once the lease is free")
 
 
 if __name__ == "__main__":
