@@ -292,6 +292,12 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
                 f.write(reg_id)
                 f.flush()
                 os.fsync(f.fileno())
+            for d in (card_dir, card_dir.parent):  # the directory entries too (card_dir may be new)
+                dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
             (sstate / "cards").mkdir(exist_ok=True)
             (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "host": HOST_ID, "id": reg_id,
                                                               "data_root": str(DATA_ROOT)}))
@@ -445,6 +451,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
         if left:
             return {"ok": False, "status": "incomplete", "shared_registration_left": left, "registration_id": reg_id,
                     "error": f"the run's registration on the shared root could not be withdrawn: {why}"}
+        shutil.rmtree(odir / "cards" / card, ignore_errors=True)  # kept by the incomplete finish
         return {"ok": True, "unregistered": True}
 
     # 1. the card's extension log (sent by the scheduler, already redacted there; masked again here)
@@ -581,9 +588,10 @@ def op_finish(req: dict, payload: bytes) -> dict:
         return {"ok": False, "status": "incomplete", "error": f"could not read this run's registration id: {exc}"[:300],
                 **done}
     left, why = _unregister_shared(o, odir, card, reg_id, log) if reg_id else ("", "")
-    if left:
+    if left:  # keep the card dir with its id: a plain retry of finish (or unregister_only) can still withdraw it
         done.update(shared_registration_left=left, registration_id=reg_id, unregister_error=why)
-    shutil.rmtree(odir / "cards" / card, ignore_errors=True)
+    else:
+        shutil.rmtree(odir / "cards" / card, ignore_errors=True)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
     if left:

@@ -678,11 +678,13 @@ class HelperPrepare(unittest.TestCase):
         self.assertFalse(fin["ok"])
         self.assertEqual(fin["status"], "incomplete")
         self.assertIn("mounted", fin["unregister_error"])
+        self.assertTrue((data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd" / "shared-registration").exists())
         shutil.move(str(moved), str(st))  # back: the retry withdraws it
         fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
                             "task": "t1", "unregister_only": True, "registration_id": fin["registration_id"]}, b"")
         self.assertTrue(fin["ok"], fin)
         self.assertFalse((st / "cards" / "c1-abcd").exists())
+        self.assertFalse((data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd").exists())
 
     def test_registration_is_not_published_without_its_local_id(self):
         t, data, shared, oh = self._two_hosts()
