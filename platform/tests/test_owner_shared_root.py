@@ -409,6 +409,18 @@ class SharedReset(unittest.TestCase):
         self.assertEqual(rc, 0, rec)
         self.assertTrue((o / "env-state" / "usage.json").exists())
 
+    def test_empty_reset_never_writes_through_a_linked_env(self):
+        o = self.data / "owners" / "agent" / "dev-e"
+        o.mkdir(parents=True)
+        victim = self.t / "victim-env"
+        victim.mkdir()
+        os.symlink(victim, o / "env")
+        rc, rec = self.ar.reset("dev-e", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0, rec)
+        self.assertEqual(list(victim.iterdir()), [])
+        agent_env.ensure_dirs(o)  # prepare's path too
+        self.assertEqual(list(victim.iterdir()), [])
+
     def test_nothing_to_clear_still_voids_the_usage_record(self):
         o = self.data / "owners" / "agent" / "dev-c"
         agent_env.ensure_dirs(o)

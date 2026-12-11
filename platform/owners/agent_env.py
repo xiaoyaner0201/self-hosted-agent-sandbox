@@ -240,8 +240,8 @@ def ensure_dirs(agent_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     env, shared = agent_root / "env", agent_root / "shared"
     for d in (env, shared, env / ".locks", env / ".log", env / "bin", env / "m2", env / "gradle-ro",
               agent_root / "m2-tail", agent_root / "gradle-tail"):
-        if d.is_symlink():
-            continue  # guard_scan quarantines it; never mkdir/chown through a planted link
+        if _linked_component(agent_root, str(d.relative_to(agent_root))) is not None:
+            continue  # d or a directory above it (e.g. env/) is a planted link: never mkdir/chown through it
         d.mkdir(parents=True, exist_ok=True)
         try:
             os.chown(d, UID, GID, follow_symlinks=False)
