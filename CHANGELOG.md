@@ -9,8 +9,9 @@ JuiceFS), so the owner can run on any host and still see them; everything rebuil
   `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for the `HOME_CACHE_DIRS`
   entries, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. `prepare` does not mount them:
   the caller mounts each over the same path inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no
-  variable to redirect). An entry whose path inside HOME runs through a link or cannot be created is left out; that
-  cache is then written into the shared HOME.
+  variable to redirect). An entry whose path inside HOME runs through a link or cannot be created is left out and gets
+  no host-local mount; where that cache then goes depends on the path (a plain directory: the shared HOME; a link: its
+  target; a file in the way: the tool cannot write it).
   `finish` measures the shared HOME; its usage record stays in the local `env-state/`.
 - `owners/agent_env.py`: `ensure_home(owner_root, shared_root=None)`, `ensure_shared`, `home_cache_dirs`,
   `shared_owner_dir`; `home_mount_mode` / `post_home` take the local state root. Never through a planted link.
