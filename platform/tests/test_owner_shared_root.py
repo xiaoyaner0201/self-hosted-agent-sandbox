@@ -574,9 +574,24 @@ class HelperPrepare(unittest.TestCase):
         self.assertEqual(fin["shared_registration_left"], str(reg))
         ext = data / "owners" / "agent" / "dev-a" / "logs" / "ext.jsonl"
         n = len(ext.read_text().splitlines()) if ext.exists() else 0
+        log_lines = (data / "owners" / "agent" / "dev-a" / "finisher.jsonl").read_text().splitlines()
         fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
-                            "task": "t1", "unregister_only": True}, b"")  # the retry: only the registration
+                            "task": "t1", "unregister_only": True},
+                           b'{"event": "done"}\n')  # the retry, as the caller sends it again: only the registration
         self.assertTrue(fin["ok"], fin)
+        self.assertEqual(fin, {"ok": True, "unregistered": True})
+        new = (data / "owners" / "agent" / "dev-a" / "finisher.jsonl").read_text().splitlines()[len(log_lines):]
+        self.assertFalse([ln for ln in new if json.loads(ln)["ev"] in ("agent_env_post", "agent_home_post", "finished")],
+                         new)  # none of the other finish work ran again
+        # the root part (fixown) is skipped for this retry
+        calls = []
+        with mock.patch.object(oh.os, "geteuid", return_value=0), \
+                mock.patch.dict(sys.modules, {"sys_helper": mock.Mock(op_fixown=lambda *a, **k: calls.append(a) or {})}):
+            r = {"op": "finish", "owner": "agent:dev-a", "sys_root": True, "unregister_only": True}
+            oh._privileged_part(r)
+            self.assertEqual(calls, [])
+            oh._privileged_part({"op": "finish", "owner": "agent:dev-a", "sys_root": True})
+            self.assertEqual(len(calls), 1)
         self.assertFalse(reg.exists())
         self.assertEqual(len(ext.read_text().splitlines()) if ext.exists() else 0, n)  # nothing appended again
 

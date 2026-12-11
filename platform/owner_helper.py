@@ -771,7 +771,8 @@ def _privileged_part(req: dict) -> None:
     """The one step that needs root: after a card with root installs, chown back to the sandbox uid every entry of the
     owner's env/, shared/ and home/ (the host root helper's fixown, same code; never follows links). Nothing else runs as root."""
     req.pop("_fixown", None)
-    if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True:
+    if os.geteuid() != 0 or req.get("op") != "finish" or req.get("sys_root") is not True \
+            or req.get("unregister_only") is True:  # that retry only withdraws a registration
         return
     import sys_helper
     sys_helper.AGENT_DATA, sys_helper.UID = str(DATA_ROOT), UID
