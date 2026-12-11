@@ -184,15 +184,37 @@ class SharedRoot(unittest.TestCase):
         os.mkfifo(h / ".readonly")
         os.chmod(h, 0o555)
         import threading
-        t = threading.Thread(target=agent_env.write_readonly_marker, args=(h, True, "over"), daemon=True)
+        errors = []
+
+        def work():
+            try:
+                agent_env.write_readonly_marker(h, True, "over")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+        t = threading.Thread(target=work, daemon=True)
         try:
             t.start()
             t.join(3)
             self.assertFalse(t.is_alive(), "write_readonly_marker blocked on a FIFO")
+            self.assertEqual(errors, [], "write_readonly_marker must not raise")
         finally:
             os.chmod(h, 0o755)
             if t.is_alive():  # unblock it
                 os.open(h / ".readonly", os.O_RDONLY | os.O_NONBLOCK)
+
+    def test_usage_record_is_replaced_atomically(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        agent_env.post_home(h, 10, self.o)
+        seen = []
+        real_replace = os.replace
+
+        def spy(src, dst, *a, **kw):
+            seen.append((pathlib.Path(src).name, pathlib.Path(dst).name))
+            return real_replace(src, dst, *a, **kw)
+        with mock.patch.object(agent_env.os, "replace", spy):
+            agent_env.post_home(h, 10, self.o)
+        self.assertTrue(any(d == "home-usage.json" for _s, d in seen), seen)
+        self.assertEqual([p.name for p in (self.o / "env-state").iterdir() if p.name.endswith(".tmp")], [])
 
     def test_usage_record_of_an_older_home_generation_is_ignored(self):
         h = agent_env.ensure_home(self.o, self.s)
@@ -391,6 +413,30 @@ class SharedReset(unittest.TestCase):
         rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=pods, settle_secs=0, home_only=True)
         self.assertEqual(rc, 3, rec)
 
+    def test_linked_shared_home_does_not_block_the_reset(self):
+        o = self.data / "owners" / "agent" / "dev-f"
+        agent_env.ensure_dirs(o)
+        s = agent_env.shared_owner_dir(self.jfs, "owners/agent/dev-f")
+        agent_env.ensure_shared(pathlib.Path("/nonexistent"), s)
+        (s / "shared" / "x").write_text("x")
+        repo = self.t / "somerepo"
+        (repo / ".git").mkdir(parents=True)
+        os.symlink(repo, s / "home")  # a link the sweep removes: never cleared, never a reason to refuse
+        rc, rec = self.ar.reset("dev-f", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0, rec)
+        self.assertEqual(list((s / "shared").iterdir()), [])
+        self.assertTrue((repo / ".git").is_dir())
+
+    def test_empty_reset_with_a_stray_local_shared_file(self):
+        o = self.data / "owners" / "agent" / "dev-g"
+        o.mkdir(parents=True)
+        (o / "shared").write_text("not a directory")
+        (o / "env-state").mkdir()
+        (o / "env-state" / "usage.json").write_text("{}")
+        rc, rec = self.ar.reset("dev-g", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0, rec)
+        self.assertFalse((o / "env-state" / "usage.json").exists())
+
     def test_empty_full_reset_clears_the_env_usage_too(self):
         o = self.data / "owners" / "agent" / "dev-d"
         o.mkdir(parents=True)
@@ -575,8 +621,9 @@ class HelperPrepare(unittest.TestCase):
         ext = data / "owners" / "agent" / "dev-a" / "logs" / "ext.jsonl"
         n = len(ext.read_text().splitlines()) if ext.exists() else 0
         log_lines = (data / "owners" / "agent" / "dev-a" / "finisher.jsonl").read_text().splitlines()
+        rid = fin["registration_id"]
         fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
-                            "task": "t1", "unregister_only": True},
+                            "task": "t1", "unregister_only": True, "registration_id": rid},
                            b'{"event": "done"}\n')  # the retry, as the caller sends it again: only the registration
         self.assertTrue(fin["ok"], fin)
         self.assertEqual(fin, {"ok": True, "unregistered": True})
@@ -594,6 +641,134 @@ class HelperPrepare(unittest.TestCase):
             self.assertEqual(len(calls), 1)
         self.assertFalse(reg.exists())
         self.assertEqual(len(ext.read_text().splitlines()) if ext.exists() else 0, n)  # nothing appended again
+
+    def _two_hosts(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared = t / "data", t / "jfs"
+        data.mkdir()
+        shared.mkdir()
+        return t, data, shared, self._helper(data, str(shared))
+
+    def test_late_unregister_keeps_a_newer_registration_of_the_same_card(self):
+        t, data, shared, oh = self._two_hosts()
+        req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+               "agent_env": True, "home": True}
+        oh.op_prepare(req, b"")
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        old_id = next(p.name.split(".", 1)[1] for p in cdir.iterdir() if p.name.startswith("shared-registration."))
+        oh.op_prepare(req, b"")  # the same card admitted again: a new registration
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        new_id = json.loads(reg.read_text())["id"]
+        self.assertNotEqual(old_id, new_id)
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1", "unregister_only": True, "registration_id": old_id}, b"")
+        self.assertTrue(fin["ok"], fin)
+        self.assertTrue(reg.exists())  # the newer one stays
+        self.assertEqual(json.loads(reg.read_text())["id"], new_id)
+        self.assertTrue((cdir / f"shared-registration.{new_id}").exists())  # and so does its local id / card dir
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")  # its own finish withdraws it
+        self.assertTrue(fin["ok"], fin)
+        self.assertFalse(reg.exists())
+        self.assertFalse(cdir.exists())
+
+    def test_unreachable_shared_state_is_not_reported_as_withdrawn(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        st = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR
+        import shutil
+        moved = t / "unmounted"
+        shutil.move(str(st), str(moved))  # the shared mount is down: an empty mount point
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")
+        self.assertFalse(fin["ok"])
+        self.assertEqual(fin["status"], "incomplete")
+        self.assertIn("mounted", fin["unregister_error"])
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        self.assertTrue(any(p.name.startswith("shared-registration.") for p in cdir.iterdir()))
+        shutil.move(str(moved), str(st))  # back: the retry withdraws it
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1", "unregister_only": True, "registration_id": fin["registration_id"]}, b"")
+        self.assertTrue(fin["ok"], fin)
+        self.assertFalse((st / "cards" / "c1-abcd").exists())
+        self.assertFalse((data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd").exists())
+
+    def test_registration_is_not_published_without_its_local_id(self):
+        t, data, shared, oh = self._two_hosts()
+        real_open = os.open
+
+        def no_space(p, *a, **kw):
+            if "shared-registration." in str(p):
+                raise OSError(28, "No space left on device")
+            return real_open(p, *a, **kw)
+        with mock.patch.object(oh.os, "open", no_space):
+            out = oh.handle(json.dumps({"op": "prepare", "owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1",
+                                        "base_image": "img:1", "agent_env": True, "home": True}).encode())
+        self.assertFalse(out["ok"])
+        cards = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards"
+        self.assertFalse((cards / "c1-abcd").exists())
+
+    def test_unreadable_id_keeps_the_card_for_a_retry(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1", "task": "t1"}
+        with mock.patch.object(oh.os, "listdir", side_effect=OSError(5, "Input/output error")):
+            fin = oh.op_finish(req, b"")
+        self.assertFalse(fin["ok"])
+        self.assertTrue(cdir.exists())
+        fin = oh.op_finish(req, b"")  # the retry withdraws it
+        self.assertTrue(fin["ok"], fin)
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        self.assertFalse(reg.exists())
+
+    def test_failed_re_registration_keeps_the_earlier_id(self):
+        t, data, shared, oh = self._two_hosts()
+        req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+               "agent_env": True, "home": True}
+        oh.op_prepare(req, b"")
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        first = json.loads(reg.read_text())["id"]
+        real_fsync = os.fsync
+        with mock.patch.object(oh.os, "fsync", side_effect=OSError(5, "Input/output error")):
+            out = oh.handle(json.dumps({"op": "prepare", **req}).encode())
+        self.assertFalse(out["ok"])
+        self.assertEqual(json.loads(reg.read_text())["id"], first)  # not replaced
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")
+        self.assertTrue(fin["ok"], fin)
+        self.assertFalse(reg.exists())  # the earlier registration is still withdrawn
+        del real_fsync
+
+    def test_linked_cards_dir_is_never_followed(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        import shutil
+        odir = data / "owners" / "agent" / "dev-a"
+        victim = t / "victim-cards"
+        shutil.move(str(odir / "cards"), str(victim))
+        os.symlink(victim, odir / "cards")
+        before = sorted(p.name for p in (victim / "c1-abcd").iterdir())
+        oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                      "task": "t1"}, b"")
+        self.assertEqual(sorted(p.name for p in (victim / "c1-abcd").iterdir()), before)
+
+    def test_empty_shared_record_is_not_taken_for_withdrawn(self):
+        t, data, shared, oh = self._two_hosts()
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        reg.write_text("")
+        with mock.patch.object(oh.time, "sleep"):
+            fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                                "task": "t1"}, b"")
+        self.assertFalse(fin["ok"])
+        self.assertEqual(fin["status"], "incomplete")
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        self.assertTrue(any(p.name.startswith("shared-registration.") for p in cdir.iterdir()))
 
     def test_gc_never_walks_a_linked_owner_state(self):
         t = pathlib.Path(tempfile.mkdtemp())
