@@ -17,6 +17,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -407,6 +408,33 @@ class HelperPrepare(unittest.TestCase):
         self.assertTrue((h / ".m2" / "settings.xml").is_symlink())
         self.assertTrue((h / ".npmrc").is_symlink())
         self.assertFalse((h / ".planted").is_symlink())  # any other link out is still removed
+
+    def test_gc_retires_this_hosts_stale_shared_registrations_only(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared = t / "data", t / "jfs"
+        data.mkdir()
+        shared.mkdir()
+        oh = self._helper(data, str(shared))
+        out = oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                             "agent_env": True, "home": True}, b"")
+        self.assertTrue(out["ok"], out)
+        st = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards"
+        (st / "c2-other").write_text(json.dumps({"t": 0, "data_root": "/another/host"}))
+        old = time.time() - 7 * 3600
+        for f in st.iterdir():
+            os.utime(f, (old, old))
+        for d in (data / "owners" / "agent" / "dev-a" / "cards").iterdir():
+            os.utime(d, (old, old))
+        g = oh.op_gc({"owner": "agent:dev-a", "active": []}, b"")
+        self.assertIn("agent:dev-a/shared-cards/c1-abcd", g["removed"])
+        self.assertFalse((st / "c1-abcd").exists())
+        self.assertTrue((st / "c2-other").exists())  # another host's run: its own gc decides
+        # an active run keeps its registration
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c3-abcd", "card_ref": "REF-3", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        os.utime(st / "c3-abcd", (old, old))
+        oh.op_gc({"owner": "agent:dev-a", "active": ["c3-abcd"]}, b"")
+        self.assertTrue((st / "c3-abcd").exists())
 
     def test_store_named_home_refused_with_home(self):
         t = pathlib.Path(tempfile.mkdtemp())

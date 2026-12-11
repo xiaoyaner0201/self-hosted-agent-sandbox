@@ -572,7 +572,8 @@ def _restic_cfg() -> dict | None:
 
 
 def op_gc(req: dict, _payload: bytes) -> dict:
-    """Card dirs (cards/<card>, card-cache/<card>) left by a scheduler that died before finish: older than ttl_s and
+    """Card dirs (cards/<card>, card-cache/<card>) and, with a shared data root, this host's run registrations there,
+    left by a scheduler that died before finish: older than ttl_s and
     not named in ``active`` (the card dirs of runs the scheduler still has; it lists them with its own kubectl, this
     helper has no cluster identity). One owner per call, or every owner when none is named."""
     ttl = _num(req, "ttl_s", 6 * 3600, 600, 30 * 86400)
@@ -604,6 +605,26 @@ def op_gc(req: dict, _payload: bytes) -> dict:
                     else:
                         d.unlink(missing_ok=True)
                 removed.append(f"{o.key}/{top}/{d.name}")
+        # the run's registration on the shared root (OWNER_SHARED_DATA_ROOT): only the ones this host made (another
+        # host's runs are not in ``active``), by the same rule as the card dirs
+        try:
+            sdir = _shared_dir(o)
+        except Bad:
+            sdir = None
+        sc = sdir / agent_env_state_dir() / "cards" if sdir is not None else None
+        if sc is not None and sc.is_dir() and not sc.is_symlink() and not sdir.is_symlink():
+            for f in sc.iterdir():
+                try:
+                    age = now - f.lstat().st_mtime
+                    mine = json.loads(f.read_text()).get("data_root") == str(DATA_ROOT)
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if not mine or age < ttl or f.name in active or not CARD_RE.match(f.name):
+                    kept += 1
+                    continue
+                if not dry:
+                    f.unlink(missing_ok=True)
+                removed.append(f"{o.key}/shared-cards/{f.name}")
     return {"ok": True, "removed": removed, "kept": kept, "dry_run": dry}
 
 

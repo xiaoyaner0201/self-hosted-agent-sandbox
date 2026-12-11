@@ -30,6 +30,7 @@ JuiceFS), so the owner can run on any host and still see them; everything rebuil
   git store, and `prepare` with `home` refuses a store named `home`.
 - The links `agent-env repo-config` plants in HOME (`/tmp/.sandbox-repo/settings.xml`, `/tmp/.sandbox-repo/npmrc`)
   are kept by the end-of-run link sweep (exact targets only).
+- `gc` also retires this host's stale run registrations on the shared root (another host's are left to its own gc).
 - SDK: `node_selector` key prefixes are validated label by label (Kubernetes DNS subdomain rules).
 - `.readonly` markers are written by descriptor (created under a fresh name, renamed over), never through a link a
   running sandbox planted. `reset` picks what to clear only after the gate, so a HOME created by a run admitted just
