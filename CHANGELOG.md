@@ -12,7 +12,8 @@
   (downloaded, promoted, refused by reason). The owner id `_depcache` is reserved.
 - `owner_helper.py`: `prepare` with `depcache` answers `depcache_m2`; `finish` with `depcache` promotes and enforces
   `depcache_quota_bytes`. Unset = unchanged.
-- `agent_env.sandbox_env`: `pnpm_config_store_dir=<env>/cache/pnpm-store`. pnpm otherwise puts its store at the root of
+- `agent_env.sandbox_env`: `pnpm_config_store_dir` and `npm_config_store_dir` = `<env>/cache/pnpm-store` (pnpm 11 reads
+  only the first, pnpm 10 only the second; Agents often install their own pnpm 10). pnpm otherwise puts its store at the root of
   the mount that holds the project (the run's own directory), so nothing was ever reused across runs.
 - `agent-env`: pnpm commands that write the store (`install`, `add`, `fetch`, ...) hold the cross-sandbox lease
   `pnpm-store`. Measured on gVisor: two sandboxes on one hostPath both get an exclusive flock / fcntl lock on the same

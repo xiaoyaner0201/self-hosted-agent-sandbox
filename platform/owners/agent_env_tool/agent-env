@@ -341,6 +341,7 @@ def cmd_wrap(tool: str, args: list[str]) -> int:
         if not writable:
             # read-only Agent env (over quota): the store cannot live there; pnpm's default (next to the project)
             os.environ.pop("pnpm_config_store_dir", None)
+            os.environ.pop("npm_config_store_dir", None)
         elif is_mutating(base, args):
             with held_or_acquired(LOCK_OF[base]):  # a global install writes the prefix and the store
                 return run_locked("pnpm-store", [real] + args)

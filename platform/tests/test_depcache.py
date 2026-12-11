@@ -238,7 +238,9 @@ class PnpmStore(unittest.TestCase):
         self.assertIn("-Dmaven.repo.local.tail=/agent/env/m2,/agent/depcache/m2 ", both)
 
     def test_store_variable(self):
-        self.assertEqual(agent_env.sandbox_env()["pnpm_config_store_dir"], "/agent/env/cache/pnpm-store")
+        e = agent_env.sandbox_env()
+        self.assertEqual(e["pnpm_config_store_dir"], "/agent/env/cache/pnpm-store")  # pnpm 11
+        self.assertEqual(e["npm_config_store_dir"], "/agent/env/cache/pnpm-store")   # pnpm 10
 
     def test_classifier(self):
         with tempfile.TemporaryDirectory() as td:
@@ -262,7 +264,8 @@ class PnpmStore(unittest.TestCase):
         (bindir / "pnpm").write_text("#!/bin/sh\necho \"store=$pnpm_config_store_dir held=$AGENT_ENV_HELD $*\"\n")
         (bindir / "pnpm").chmod(0o755)
         env = dict(os.environ, AGENT_ENV_DIR=str(env_dir), PATH=f"{bindir}:/usr/bin:/bin",
-                   pnpm_config_store_dir=str(env_dir / "cache" / "pnpm-store"), AGENT_ENV_LOCK_WAIT="2")
+                   pnpm_config_store_dir=str(env_dir / "cache" / "pnpm-store"),
+                   npm_config_store_dir=str(env_dir / "cache" / "pnpm-store"), AGENT_ENV_LOCK_WAIT="2")
         env.pop("AGENT_ENV_HELD", None)
         return subprocess.run([sys.executable, str(TOOL), "wrap", "pnpm", "--", *args], env=env, capture_output=True,
                               text=True, timeout=30), env_dir
