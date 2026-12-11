@@ -284,11 +284,31 @@ PNPM_STORE_WRITERS = {"install", "i", "add", "remove", "rm", "uninstall", "un", 
                       "ln", "import", "fetch", "rebuild", "rb", "dedupe", "prune", "store", "dlx", "patch-commit"}
 
 
+# pnpm options that take the NEXT word as their value (`pnpm -C dir install`, `pnpm --filter app install`)
+PNPM_VALUE_OPTS = {"-C", "--dir", "-F", "--filter", "--filter-prod", "--reporter", "--loglevel", "--store-dir",
+                   "--virtual-store-dir", "--modules-dir", "--registry", "--workspace-concurrency",
+                   "--network-concurrency", "--child-concurrency", "--test-pattern", "--changed-files-ignore-pattern",
+                   "--lockfile-dir", "--global-dir", "--global-bin-dir", "--cache-dir", "--state-dir", "--config"}
+
+
+def pnpm_command(args: list[str]) -> str:
+    """pnpm's subcommand: the first word that is neither an option nor an option's value."""
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a.startswith("-"):
+            skip = "=" not in a and a in PNPM_VALUE_OPTS
+            continue
+        return a
+    return ""
+
+
 def is_store_writer(tool: str, args: list[str]) -> bool:
     if ALIASES.get(tool, tool) != "pnpm":
         return False
-    words = [a for a in args if not a.startswith("-")]
-    return bool(words) and words[0] in PNPM_STORE_WRITERS
+    return pnpm_command(args) in PNPM_STORE_WRITERS
 
 
 def find_real(tool: str) -> str | None:
@@ -343,8 +363,11 @@ def cmd_wrap(tool: str, args: list[str]) -> int:
             os.environ.pop("pnpm_config_store_dir", None)
             os.environ.pop("npm_config_store_dir", None)
         elif is_mutating(base, args):
-            with held_or_acquired(LOCK_OF[base]):  # a global install writes the prefix and the store
-                return run_locked("pnpm-store", [real] + args)
+            # a global install writes the prefix and the store. Order: store first, then the prefix, the same order a
+            # project install's lifecycle script that runs `pnpm add -g` gets them in (it borrows the store): a
+            # consistent order cannot form a wait cycle.
+            with held_or_acquired("pnpm-store"):
+                return run_locked(LOCK_OF[base], [real] + args)
         else:
             return run_locked("pnpm-store", [real] + args)
     if not writable or not is_mutating(base, args):

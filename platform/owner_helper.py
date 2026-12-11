@@ -526,8 +526,9 @@ def op_finish(req: dict, payload: bytes) -> dict:
                 if mirror and (len(mirror) > 512 or not mirror.startswith(("http://", "https://"))
                                or any(ch.isspace() for ch in mirror)):
                     raise Bad("bad depcache_mirror")
+                quota = int(_num(req, "depcache_quota_bytes", 20 * 2**30, 0, 2**42))  # validated before any promotion
                 d = depcache.promote_maven(DATA_ROOT, cc / "m2", mirror=mirror or None, owner=o.key, run=card_ref)
-                q = depcache.enforce_quota(DATA_ROOT, int(_num(req, "depcache_quota_bytes", 20 * 2**30, 0, 2**42)))
+                q = depcache.enforce_quota(DATA_ROOT, quota)
                 log("depcache_promote", **d, quota=q)
                 done["depcache"] = {k: d.get(k) for k in ("downloaded", "promoted", "existed", "refused", "reason")}
             except Exception as exc:  # noqa: BLE001

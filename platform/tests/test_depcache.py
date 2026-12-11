@@ -150,6 +150,35 @@ class Layer(unittest.TestCase):
         self.assertEqual(res["refused"].get("checksum_mismatch"), 1)
         self.assertFalse((depcache.maven_dir(self.data) / JAR).exists())
 
+    def test_every_call_leaves_a_stats_line(self):
+        res = depcache.promote_maven(self.data, self.card, mirror="", fetch=lambda u: None, owner="o", run="r1")
+        self.assertEqual(res["reason"], "no_mirror")
+        res = depcache.promote_maven(self.data, pathlib.Path(self.data) / "nope", mirror="http://m.invalid", owner="o",
+                                     run="r2")
+        self.assertEqual(res["reason"], "no_card_cache")
+        lines = [json.loads(x) for x in (depcache.layer_root(self.data) / "state" / "stats.jsonl").read_text().splitlines()]
+        self.assertEqual([(x["run"], x["reason"]) for x in lines], [("r1", "no_mirror"), ("r2", "no_card_cache")])
+
+    def test_url_is_quoted_and_every_promoted_version_is_evictable(self):
+        seen = []
+        put(self.card, JAR, b"jar-bytes")
+        put(self.card, POM, b"<project/>")
+        put(self.card, "org/example/lib/2.0/lib-2.0 bad.jar", b"x")  # passes the layout check, has a space
+
+        def fetch(u):
+            seen.append(u)
+            return sha1(b"jar-bytes") if u.endswith(".jar") else sha1(b"<project/>")
+        res = depcache.promote_maven(self.data, self.card, mirror="http://mirror.invalid/m2", fetch=fetch)
+        self.assertEqual(res["promoted"], 2, res)
+        self.assertEqual(res["refused"].get("checksum_mismatch"), 1, res)
+        self.assertIn("http://mirror.invalid/m2/org/example/lib/2.0/lib-2.0%20bad.jar", seen)
+        admitted = {json.loads(x)["dir"] for x in
+                    (depcache.layer_root(self.data) / "state" / "admitted.jsonl").read_text().splitlines()}
+        dest = depcache.maven_dir(self.data)
+        on_disk = {str(p.parent.relative_to(dest)) for p in dest.rglob("*") if p.is_file()}
+        self.assertTrue(on_disk)
+        self.assertLessEqual(on_disk, admitted)
+
     def test_no_mirror_promotes_nothing(self):
         put(self.card, JAR, b"jar-bytes")
         res = depcache.promote_maven(self.data, self.card, mirror="", fetch=lambda u: sha1(b"jar-bytes"))
@@ -216,10 +245,12 @@ class Fetch(unittest.TestCase):
         cls.srv.shutdown()
 
     def test_fetch(self):
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"  # loopback server: never via a proxy
         self.assertEqual(depcache._fetch_sha1(f"{self.base}/ok.jar"), sha1(b"x"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/auth.jar"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/junk.jar"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/missing.jar"))
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/bad name.jar"))  # http.client.InvalidURL: no checksum
 
 
 def _load_tool(env_dir: str):
@@ -248,7 +279,11 @@ class PnpmStore(unittest.TestCase):
             for a in (["install"], ["i", "--frozen-lockfile"], ["add", "x"], ["import"], ["fetch"], ["store", "prune"],
                       ["add", "-g", "x"]):
                 self.assertTrue(m.is_store_writer("pnpm", a), a)
-            for a in (["run", "build"], ["exec", "tsc"], ["-v"], ["ls"], ["test"], []):
+            for a in (["-C", "/w/app", "install"], ["--dir", "app", "i"], ["--filter", "app", "install"],
+                      ["--filter=app", "install"], ["-F", "app", "add", "x"], ["-r", "install"]):
+                self.assertTrue(m.is_store_writer("pnpm", a), a)
+            for a in (["run", "build"], ["exec", "tsc"], ["-v"], ["ls"], ["test"], [], ["--filter", "install", "run", "x"],
+                      ["-C", "install", "run", "build"]):
                 self.assertFalse(m.is_store_writer("pnpm", a), a)
             self.assertFalse(m.is_store_writer("npm", ["install"]))
             self.assertFalse(m.is_mutating("pnpm", ["install"]))

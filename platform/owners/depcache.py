@@ -37,6 +37,7 @@ import pathlib
 import shutil
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 LAYER_DIR = "_depcache"
@@ -47,6 +48,7 @@ SKIP_NAMES = ("_remote.repositories", "resolver-status.properties", "maven-metad
 MAX_FILE = int(os.environ.get("SANDBOX_DEPCACHE_MAX_FILE", str(512 * 2**20)))
 FETCH_TIMEOUT = float(os.environ.get("SANDBOX_DEPCACHE_FETCH_TIMEOUT", "10"))
 MAX_CHECKS = int(os.environ.get("SANDBOX_DEPCACHE_MAX_CHECKS", "4000"))  # checksum fetches per call (bounded finish)
+BUDGET_SECS = float(os.environ.get("SANDBOX_DEPCACHE_BUDGET_SECS", "300"))  # whole checksum phase per call
 
 
 def layer_root(data_root: str | os.PathLike) -> pathlib.Path:
@@ -60,7 +62,8 @@ def maven_dir(data_root: str | os.PathLike) -> pathlib.Path:
 def _state(data_root) -> pathlib.Path:
     d = layer_root(data_root) / STATE
     d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(d, 0o700)
     return d
 
 
@@ -73,11 +76,10 @@ def ensure(data_root: str | os.PathLike) -> pathlib.Path | None:
         if d.is_symlink():
             return None
         d.mkdir(parents=True, exist_ok=True)
-        try:
+        with contextlib.suppress(OSError):  # not root / not the owner: the layer stays as it is
             os.chown(d, 0, 0, follow_symlinks=False)
-        except OSError:
-            pass
-        os.chmod(d, 0o755)
+        with contextlib.suppress(OSError):
+            os.chmod(d, 0o755)
     _state(data_root)
     return root / MAVEN
 
@@ -145,7 +147,7 @@ def _fetch_sha1(url: str) -> str | None:
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:  # noqa: S310 (http(s) mirror from config)
             body = r.read(256).decode("ascii", "replace").strip()
-    except (urllib.error.URLError, OSError, ValueError):
+    except Exception:  # noqa: BLE001  any failure for this one URL (incl. http.client.InvalidURL) = no checksum
         return None
     word = body.split()[0].lower() if body else ""
     return word if len(word) == 40 and all(c in "0123456789abcdef" for c in word) else None
@@ -162,86 +164,115 @@ def _sha1(path: pathlib.Path) -> str:
 def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: str | None = None,
                   fetch=None, owner: str = "", run: str = "") -> dict:
     """After a run: copy the released artifacts its card cache downloaded into the shared tail, each one only if its
-    copy matches the checksum the site mirror publishes. Serialised per host (flock, real kernel). Never raises for
-    a single file; returns counts."""
+    copy matches the checksum the site mirror publishes. Checksums and copies happen outside the host lock (bounded
+    by MAX_CHECKS and BUDGET_SECS); only the final renames are serialised per host (flock, real kernel). Never raises
+    for a single file; returns counts and writes one stats line (except when the layer path is a link)."""
     mirror = mirror_url() if mirror is None else mirror.rstrip("/")
     fetch = fetch or _fetch_sha1
     # downloaded: released artifacts the run fetched itself (its tails did not have them): fewer = more hits
     out: dict = {"card_files": 0, "downloaded": 0, "promoted": 0, "existed": 0, "bytes": 0, "refused": {}}
     dest = ensure(data_root)
     if dest is None:
-        return {**out, "reason": "layer_is_link"}
-    if not mirror:
-        return {**out, "reason": "no_mirror"}
-    if not card_m2.is_dir() or card_m2.is_symlink():
-        return {**out, "reason": "no_card_cache"}
-    if not mirror.startswith(("http://", "https://")):
-        return {**out, "reason": "bad_mirror"}
+        return {**out, "reason": "layer_is_link"}  # nothing safe to write a stats line into
     t0 = time.time()
+
+    def done(reason: str = "") -> dict:
+        if reason:
+            out["reason"] = reason
+        out["secs"] = round(time.time() - t0, 2)
+        _stat_line(data_root, {"ev": "promote", "owner": owner, "run": run, **out})
+        return out
+
+    if not mirror:
+        return done("no_mirror")
+    if not card_m2.is_dir() or card_m2.is_symlink():
+        return done("no_card_cache")
+    if not mirror.startswith(("http://", "https://")):
+        return done("bad_mirror")
     checks = 0
 
     def refuse(why: str):
         out["refused"][why] = out["refused"].get(why, 0) + 1
 
-    with _locked(data_root):
-        for rel, src in _candidates(card_m2):
-            out["card_files"] += 1
-            why = _reason_to_skip(rel, src)
-            if why:
-                if why != "bookkeeping":
-                    refuse(why)
-                continue
-            out["downloaded"] += 1
-            if _linked(src, card_m2):
-                refuse("link")
-                continue
-            dst = dest / rel
-            if dst.exists() or dst.is_symlink():
-                out["existed"] += 1
-                continue
-            if checks >= MAX_CHECKS:
-                refuse("check_budget")
-                continue
-            checks += 1
-            want = fetch(f"{mirror}/{rel}")
-            if not want:
-                refuse("no_mirror_checksum")  # private / per-owner / absent from the mirror: stays in the owner's tail
-                continue
-            # copy into the never-mounted state dir (same filesystem), hash the copy, only then create the
-            # directories in the layer (never through a link) and rename it in: a refused file leaves nothing behind
-            tmp = _state(data_root) / f"in-{os.getpid()}-{out['card_files']}"
-            try:
-                fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, "rb") as fin, open(tmp, "xb") as fout:
-                    shutil.copyfileobj(fin, fout, 1 << 20)
-                if _sha1(tmp) != want:
-                    refuse("checksum_mismatch")
-                    tmp.unlink(missing_ok=True)
-                    continue
-                par = dest
-                for part in rel.parts[:-1]:
-                    par = par / part
-                    if par.is_symlink():
-                        raise IsADirectoryError("link in the layer")
-                    if not par.exists():
-                        par.mkdir(mode=0o755)
-                os.chmod(tmp, 0o444)
-                os.replace(tmp, dst)
-            except IsADirectoryError:
-                refuse("link")
+    # 1) without the host lock (network and copying can be slow; other owners' promotions and quota must not wait):
+    #    fetch the mirror's checksum, copy the file into the never-mounted state dir, hash the COPY.
+    staged: list[tuple[pathlib.PurePosixPath, pathlib.Path]] = []
+    state = _state(data_root)
+    for rel, src in _candidates(card_m2):
+        out["card_files"] += 1
+        why = _reason_to_skip(rel, src)
+        if why:
+            if why != "bookkeeping":
+                refuse(why)
+            continue
+        out["downloaded"] += 1
+        if _linked(src, card_m2):
+            refuse("link")
+            continue
+        dst = dest / rel
+        if dst.exists() or dst.is_symlink():
+            out["existed"] += 1
+            continue
+        if checks >= MAX_CHECKS:
+            refuse("check_budget")
+            continue
+        if time.time() - t0 > BUDGET_SECS:
+            refuse("time_budget")
+            continue
+        checks += 1
+        want = fetch(f"{mirror}/{urllib.parse.quote(str(rel))}")
+        if not want:
+            refuse("no_mirror_checksum")  # private / per-owner / absent from the mirror: stays in the owner's tail
+            continue
+        tmp = state / f"in-{os.getpid()}-{out['card_files']}"
+        try:
+            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as fin, open(tmp, "xb") as fout:
+                shutil.copyfileobj(fin, fout, 1 << 20)
+            if _sha1(tmp) != want:
+                refuse("checksum_mismatch")
                 tmp.unlink(missing_ok=True)
                 continue
-            except OSError:
-                refuse("io")
-                with contextlib.suppress(OSError):
-                    tmp.unlink()
-                continue
-            out["promoted"] += 1
-            out["bytes"] += dst.stat().st_size
-            _admitted(data_root, rel)
-    out["secs"] = round(time.time() - t0, 2)
-    _stat_line(data_root, {"ev": "promote", "owner": owner, "run": run, **out})
-    return out
+            os.chmod(tmp, 0o444)
+        except OSError:
+            refuse("io")
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            continue
+        staged.append((rel, tmp))
+
+    # 2) under the host lock: re-check, create directories (never through a link), record the admission, rename in.
+    #    The admission is recorded BEFORE the rename, so a version the layer holds is always one quota can evict.
+    try:
+        with _locked(data_root):
+            for rel, tmp in staged:
+                dst = dest / rel
+                try:
+                    if dst.exists() or dst.is_symlink():
+                        out["existed"] += 1
+                        continue
+                    par = dest
+                    for part in rel.parts[:-1]:
+                        par = par / part
+                        if par.is_symlink():
+                            raise IsADirectoryError("link in the layer")
+                        if not par.exists():
+                            par.mkdir(mode=0o755)
+                    _admitted(data_root, rel)
+                    os.replace(tmp, dst)
+                except IsADirectoryError:
+                    refuse("link")
+                    continue
+                except OSError:
+                    refuse("io")
+                    continue
+                out["promoted"] += 1
+                out["bytes"] += dst.stat().st_size
+    finally:
+        for _rel, tmp in staged:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+    return done()
 
 
 @contextlib.contextmanager
