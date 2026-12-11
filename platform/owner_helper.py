@@ -618,13 +618,19 @@ def op_gc(req: dict, _payload: bytes) -> dict:
         except Bad:
             sdir = None
         sc = sdir / agent_env_state_dir() / "cards" if sdir is not None else None
-        if sc is not None and sc.is_dir() and not sc.is_symlink() and not sdir.is_symlink():
+        # never through a link a sandbox could have planted: the owner dir, .owner-state and cards/ all real dirs
+        if sc is not None and not sdir.is_symlink() and not sc.parent.is_symlink() and sc.is_dir() \
+                and not sc.is_symlink():
             def stale(f: pathlib.Path) -> bool:
                 try:
-                    return (json.loads(f.read_text()).get("host") == HOST_ID and now - f.lstat().st_mtime >= ttl
-                            and f.name not in active and bool(CARD_RE.match(f.name)))
+                    fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd) as fh:
+                        rec = json.loads(fh.read())
+                        age = now - os.fstat(fh.fileno()).st_mtime
+                    return (rec.get("host") == HOST_ID and age >= ttl and f.name not in active
+                            and bool(CARD_RE.match(f.name)))
                 except (OSError, ValueError, AttributeError):
-                    return False  # unreadable or from an older helper: kept
+                    return False  # a link, unreadable or from an older helper: kept
             for f in list(sc.iterdir()):
                 if not stale(f):
                     kept += 1
@@ -636,8 +642,9 @@ def op_gc(req: dict, _payload: bytes) -> dict:
                     import fcntl
                     with contextlib.ExitStack() as stack:
                         for lock_path in (odir / "env-state" / "gate.lock", sc.parent / "gate.lock"):
-                            if lock_path.parent.is_dir():
-                                fcntl.flock(stack.enter_context(open(lock_path, "a")), fcntl.LOCK_EX)
+                            if lock_path.parent.is_dir() and not lock_path.parent.is_symlink():
+                                lfd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+                                fcntl.flock(stack.enter_context(os.fdopen(lfd, "a")), fcntl.LOCK_EX)
                         if not stale(f):
                             kept += 1
                             continue
