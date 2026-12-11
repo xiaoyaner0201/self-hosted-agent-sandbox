@@ -94,7 +94,9 @@ class Layer(unittest.TestCase):
         self.assertEqual(res["refused"].get("checksum_mismatch"), 1)
         self.assertEqual(res["refused"].get("snapshot"), 1)
         self.assertEqual(oct((dest / JAR).stat().st_mode & 0o777), "0o444")
-        self.assertEqual(list(dest.rglob(".*.in-*")), [])  # no temp left behind
+        self.assertEqual(list((depcache.layer_root(self.data) / "state").glob("in-*")), [])  # no temp left behind
+        self.assertFalse((dest / "org/evil").exists())  # a refused file leaves no directory behind
+        self.assertFalse((dest / "com").exists())
         line = json.loads((depcache.layer_root(self.data) / "state" / "stats.jsonl").read_text().splitlines()[-1])
         self.assertEqual((line["ev"], line["owner"], line["promoted"]), ("promote", "agent:a", 2))
         self.assertEqual(line["downloaded"], 4)  # released artifacts only (not the SNAPSHOT)

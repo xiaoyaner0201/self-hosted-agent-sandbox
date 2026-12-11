@@ -3,7 +3,7 @@
 ## platform 0.5.0 (unreleased) — a dependency layer shared across owners; pnpm store
 
 - `owners/depcache.py`: one read-only dependency layer per sandbox host shared by every owner
-  (`<data-root>/_depcache/m2`, root-owned, files 0444). A caller mounts it read-only and lists it as the last Maven
+  (`<data-root>/_depcache/m2`, files 0444, mounted read-only into sandboxes). A caller mounts it read-only and lists it as the last Maven
   tail (`-Dmaven.repo.local.tail=<own tail>,<shared tail>`). `promote_maven` (after a run, in the scheduler) admits a
   file the run downloaded only when its copy in the layer matches the SHA-1 the site mirror publishes anonymously:
   a run cannot plant a forged artifact for other owners, and an artifact only an authenticated per-owner route serves

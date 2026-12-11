@@ -5,7 +5,8 @@ from that run's writable card cache by ``sys_image.merge_m2``). That keeps a sec
 first one already has only if they are the same owner. This module adds ONE more read-only tail per host, shared by
 all owners:
 
-    <data-root>/_depcache/m2/       Maven repository layout, root-owned, files 0444; sandboxes mount it read-only and
+    <data-root>/_depcache/m2/       Maven repository layout, files 0444 owned by whoever runs this (the scheduler; it may
+                                    be the sandbox uid); sandboxes mount it READ-ONLY (that is the protection) and
                                     list it as the LAST tail (own tail first):
                                     -Dmaven.repo.local.tail=<own tail>,<shared tail>
     <data-root>/_depcache/state/    never mounted: lock, admission log (stats.jsonl), refusal memo
@@ -64,8 +65,9 @@ def _state(data_root) -> pathlib.Path:
 
 
 def ensure(data_root: str | os.PathLike) -> pathlib.Path | None:
-    """Create the layer (root-owned, world-readable, not writable by the sandbox uid). Returns the Maven dir to mount
-    read-only, or None when the layer path is a link (never mounted, never written through)."""
+    """Create the layer (world-readable; owned by root when this runs as root). Sandboxes only ever get it as a
+    read-only mount. Returns the Maven dir, or None when the layer path is a link (never mounted, never written
+    through)."""
     root = layer_root(data_root)
     for d in (root, root / MAVEN):
         if d.is_symlink():
@@ -205,20 +207,9 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
             if not want:
                 refuse("no_mirror_checksum")  # private / per-owner / absent from the mirror: stays in the owner's tail
                 continue
-            # parent dirs: created by us, never through a link
-            par = dest
-            bad = False
-            for part in rel.parts[:-1]:
-                par = par / part
-                if par.is_symlink():
-                    bad = True
-                    break
-                if not par.exists():
-                    par.mkdir(mode=0o755)
-            if bad:
-                refuse("link")
-                continue
-            tmp = dst.with_name(f".{dst.name}.in-{os.getpid()}")
+            # copy into the never-mounted state dir (same filesystem), hash the copy, only then create the
+            # directories in the layer (never through a link) and rename it in: a refused file leaves nothing behind
+            tmp = _state(data_root) / f"in-{os.getpid()}-{out['card_files']}"
             try:
                 fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
                 with os.fdopen(fd, "rb") as fin, open(tmp, "xb") as fout:
@@ -227,8 +218,19 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
                     refuse("checksum_mismatch")
                     tmp.unlink(missing_ok=True)
                     continue
+                par = dest
+                for part in rel.parts[:-1]:
+                    par = par / part
+                    if par.is_symlink():
+                        raise IsADirectoryError("link in the layer")
+                    if not par.exists():
+                        par.mkdir(mode=0o755)
                 os.chmod(tmp, 0o444)
                 os.replace(tmp, dst)
+            except IsADirectoryError:
+                refuse("link")
+                tmp.unlink(missing_ok=True)
+                continue
             except OSError:
                 refuse("io")
                 with contextlib.suppress(OSError):
