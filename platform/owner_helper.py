@@ -551,15 +551,31 @@ def op_finish(req: dict, payload: bytes) -> dict:
         except Exception as exc:  # noqa: BLE001
             log("restic_snapshot_err", error=str(exc)[:300])
 
+    # withdraw this run's registration on the shared root (a few tries: the shared filesystem may blink). If it stays,
+    # say so: the caller retries finish, or this host's gc retires it once it is past its ttl.
+    unregistered = True
     try:
         sdir = _shared_dir(o)
-        if sdir is not None and not sdir.is_symlink():
-            (sdir / agent_env_state_dir() / "cards" / card).unlink(missing_ok=True)
-    except (OSError, Bad) as exc:
-        log("shared_card_unregister_error", error=str(exc)[:200])
+    except Bad:
+        sdir = None
+    if sdir is not None and not sdir.is_symlink() and not (sdir / agent_env_state_dir()).is_symlink():
+        reg = sdir / agent_env_state_dir() / "cards" / card
+        for i in range(3):
+            try:
+                reg.unlink(missing_ok=True)
+                break
+            except OSError as exc:
+                log("shared_card_unregister_error", attempt=i + 1, error=str(exc)[:200])
+                time.sleep(0.5 * (i + 1))
+        else:
+            unregistered = False
+            done["shared_registration_left"] = str(reg)
     shutil.rmtree(odir / "cards" / card, ignore_errors=True)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
+    if not unregistered:
+        return {"ok": False, "status": "incomplete", "error": "the run's registration on the shared root could not "
+                "be withdrawn; finish again later (gc retires it after its ttl)", **done}
     return {"ok": True, **done}
 
 

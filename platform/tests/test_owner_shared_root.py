@@ -165,6 +165,35 @@ class SharedRoot(unittest.TestCase):
         self.assertFalse((h / ".cache").exists())
         self.assertTrue((victim / "cache" / "keep").is_file())
 
+    def test_pruning_keeps_the_mounted_cache_directories(self):
+        h = agent_env.ensure_home(self.o, self.s)
+        caches = agent_env.home_cache_dirs(self.o, h)
+        d = pathlib.Path(caches[".npm"])
+        (d / "sub").mkdir()
+        (d / "sub" / "blob").write_bytes(b"x" * 50_000)
+        ino = d.stat().st_ino
+        agent_env.post_home(h, 20_000, self.o)
+        self.assertTrue(d.is_dir())  # a running sandbox's bind mount still points at it
+        self.assertEqual(d.stat().st_ino, ino)
+        self.assertEqual(list(d.iterdir()), [])
+
+    def test_marker_fallback_never_blocks_on_a_fifo(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        h = agent_env.ensure_home(self.o, self.s)
+        os.mkfifo(h / ".readonly")
+        os.chmod(h, 0o555)
+        import threading
+        t = threading.Thread(target=agent_env.write_readonly_marker, args=(h, True, "over"), daemon=True)
+        try:
+            t.start()
+            t.join(3)
+            self.assertFalse(t.is_alive(), "write_readonly_marker blocked on a FIFO")
+        finally:
+            os.chmod(h, 0o755)
+            if t.is_alive():  # unblock it
+                os.open(h / ".readonly", os.O_RDONLY | os.O_NONBLOCK)
+
     def test_usage_record_of_an_older_home_generation_is_ignored(self):
         h = agent_env.ensure_home(self.o, self.s)
         (h / "cfg").write_bytes(b"x" * 1000)
@@ -319,6 +348,67 @@ class SharedReset(unittest.TestCase):
         self.assertEqual(rec["markers_left"], [str(shared_marker)])
         self.assertFalse((o / "env-state" / "resetting").exists())  # the others are still withdrawn
 
+    def test_publish_failure_reports_markers_left(self):
+        o = self.data / "owners" / "agent" / "dev-a"
+        agent_env.ensure_dirs(o)
+        self._shared_owner("dev-a")
+        st = agent_env.shared_owner_dir(self.jfs, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR
+        real_open, real_unlink = open, pathlib.Path.unlink
+        local_marker = o / "env-state" / "resetting"
+
+        def failing_open(p, *a, **kw):
+            if str(p) == str(st / "gate.lock"):
+                raise OSError("shared filesystem gone")
+            return real_open(p, *a, **kw)
+
+        def failing_unlink(p, *a, **kw):
+            if p == local_marker:
+                raise OSError("busy")
+            return real_unlink(p, *a, **kw)
+        with mock.patch("builtins.open", failing_open), mock.patch.object(pathlib.Path, "unlink", failing_unlink), \
+                mock.patch.object(self.ar.time, "sleep"):
+            rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 4, rec)
+        self.assertIn("could not publish", rec["error"])
+        self.assertEqual(rec["markers_left"], [str(local_marker)])
+
+    def test_shared_home_holding_a_git_store_is_never_cleared(self):
+        o = self.data / "owners" / "agent" / "dev-a"
+        agent_env.ensure_dirs(o)
+        s = self._shared_owner("dev-a")
+        (s / "home" / ".git").mkdir()
+        for home_only in (True, False):
+            rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                    home_only=home_only, force=True)
+            self.assertEqual(rc, 3, rec)
+            self.assertTrue((s / "home" / ".gitconfig").is_file())
+
+        def pods(_a):  # appears behind the gate
+            (s / "home" / ".git").mkdir(exist_ok=True)
+            return []
+        import shutil
+        shutil.rmtree(s / "home" / ".git")
+        rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=pods, settle_secs=0, home_only=True)
+        self.assertEqual(rc, 3, rec)
+
+    def test_empty_full_reset_clears_the_env_usage_too(self):
+        o = self.data / "owners" / "agent" / "dev-d"
+        o.mkdir(parents=True)
+        (o / "env-state").mkdir()
+        (o / "env-state" / "usage.json").write_text('{"bytes": 99999999999}')
+        rc, rec = self.ar.reset("dev-d", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0, rec)
+        self.assertFalse((o / "env-state" / "usage.json").exists())
+        # --home-only keeps it
+        (o / "env-state" / "usage.json").write_text('{"bytes": 1}')
+        import shutil
+        for sub in ("env", "shared"):
+            shutil.rmtree(o / sub, ignore_errors=True)
+        rc, rec = self.ar.reset("dev-d", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                home_only=True)
+        self.assertEqual(rc, 0, rec)
+        self.assertTrue((o / "env-state" / "usage.json").exists())
+
     def test_nothing_to_clear_still_voids_the_usage_record(self):
         o = self.data / "owners" / "agent" / "dev-c"
         agent_env.ensure_dirs(o)
@@ -448,6 +538,32 @@ class HelperPrepare(unittest.TestCase):
         os.utime(st / "c3-abcd", (old, old))
         oh.op_gc({"owner": "agent:dev-a", "active": ["c3-abcd"]}, b"")
         self.assertTrue((st / "c3-abcd").exists())
+
+    def test_finish_reports_a_shared_registration_it_could_not_withdraw(self):
+        t = pathlib.Path(tempfile.mkdtemp())
+        data, shared = t / "data", t / "jfs"
+        data.mkdir()
+        shared.mkdir()
+        oh = self._helper(data, str(shared))
+        oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                       "agent_env": True, "home": True}, b"")
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        real_unlink = pathlib.Path.unlink
+
+        def failing_unlink(p, *a, **kw):
+            if p == reg:
+                raise OSError("read-only for a moment")
+            return real_unlink(p, *a, **kw)
+        with mock.patch.object(pathlib.Path, "unlink", failing_unlink), mock.patch.object(oh.time, "sleep"):
+            fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                                "task": "t1"}, b"")
+        self.assertFalse(fin["ok"])
+        self.assertEqual(fin["status"], "incomplete")
+        self.assertEqual(fin["shared_registration_left"], str(reg))
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")  # the retry succeeds
+        self.assertTrue(fin["ok"], fin)
+        self.assertFalse(reg.exists())
 
     def test_gc_never_walks_a_linked_owner_state(self):
         t = pathlib.Path(tempfile.mkdtemp())
