@@ -48,7 +48,9 @@ k3s Pod that drops to the sandbox uid), and this one reuses the root helper's co
 Configuration (env): OWNER_BASE_IMAGE (for admin sys-image rebuild), OWNER_DATA_ROOT (data root as mounted here = its host path), OWNER_SYS_HELPER (unix socket of
 the host root helper ai-sbx-sys, for install/build/has), OWNER_RESTIC_CONFIG (root 0600 cold-store config on the
 host; empty = no cold store), OWNER_SANDBOX_NAMESPACES (where card Pods run, for reset/gc busy checks),
-OWNER_PAYLOAD_MAX (bytes, default 8 MiB), OWNER_ADMIT_URL (host admission service, e.g. http://127.0.0.1:8198).
+OWNER_PAYLOAD_MAX (bytes, default 8 MiB), OWNER_ADMIT_URL (host admission service, e.g. http://127.0.0.1:8198),
+OWNER_SHARED_DATA_ROOT (a data root every sandbox host mounts: HOME + shared area there), OWNER_HOST_ID (this host's
+name in the run registrations on that root; default the machine's name).
 """
 from __future__ import annotations
 
@@ -76,6 +78,9 @@ RESTIC_CONFIG = os.environ.get("OWNER_RESTIC_CONFIG", "")
 # owner's HOME and shared area live under <OWNER_SHARED_DATA_ROOT>/owners/<kind>/<id>/ instead of next to env/; the
 # caches inside HOME stay on this host (home_caches in the prepare answer). Empty = everything on this host's disk.
 SHARED_DATA_ROOT = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
+# Which host registered a run on the shared root (gc retires only its own): OWNER_HOST_ID, else this machine's name
+# (the helper runs with the host network, so that is the node's). Data-root paths are no identity: hosts share defaults.
+HOST_ID = os.environ.get("OWNER_HOST_ID", "") or __import__("socket").gethostname()
 PAYLOAD_MAX = int(os.environ.get("OWNER_PAYLOAD_MAX", str(8 * 2**20)))
 UID = 10000
 
@@ -279,7 +284,8 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         (card_dir / "env-gate-passed").write_text(str(time.time()))
         if sstate is not None:
             (sstate / "cards").mkdir(exist_ok=True)
-            (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "data_root": str(DATA_ROOT)}))
+            (sstate / "cards" / card).write_text(json.dumps({"t": time.time(), "host": HOST_ID,
+                                                              "data_root": str(DATA_ROOT)}))
 
     # the git stores the caller asks for: live work trees every sandbox of this owner mounts (.git read-only)
     if layouts:
@@ -572,7 +578,8 @@ def _restic_cfg() -> dict | None:
 
 
 def op_gc(req: dict, _payload: bytes) -> dict:
-    """Card dirs (cards/<card>, card-cache/<card>) left by a scheduler that died before finish: older than ttl_s and
+    """Card dirs (cards/<card>, card-cache/<card>) and, with a shared data root, this host's run registrations there,
+    left by a scheduler that died before finish: older than ttl_s and
     not named in ``active`` (the card dirs of runs the scheduler still has; it lists them with its own kubectl, this
     helper has no cluster identity). One owner per call, or every owner when none is named."""
     ttl = _num(req, "ttl_s", 6 * 3600, 600, 30 * 86400)
@@ -604,6 +611,38 @@ def op_gc(req: dict, _payload: bytes) -> dict:
                     else:
                         d.unlink(missing_ok=True)
                 removed.append(f"{o.key}/{top}/{d.name}")
+        # the run's registration on the shared root (OWNER_SHARED_DATA_ROOT): only the ones this host made (HOST_ID;
+        # another host's runs are not in ``active``), by the same rule as the card dirs
+        try:
+            sdir = _shared_dir(o)
+        except Bad:
+            sdir = None
+        sc = sdir / agent_env_state_dir() / "cards" if sdir is not None else None
+        if sc is not None and sc.is_dir() and not sc.is_symlink() and not sdir.is_symlink():
+            def stale(f: pathlib.Path) -> bool:
+                try:
+                    return (json.loads(f.read_text()).get("host") == HOST_ID and now - f.lstat().st_mtime >= ttl
+                            and f.name not in active and bool(CARD_RE.match(f.name)))
+                except (OSError, ValueError, AttributeError):
+                    return False  # unreadable or from an older helper: kept
+            for f in list(sc.iterdir()):
+                if not stale(f):
+                    kept += 1
+                    continue
+                if not dry:
+                    # under both gate locks, in prepare's order (local, then shared), and checked again: a prepare of
+                    # the same card may have just registered it anew
+                    import contextlib
+                    import fcntl
+                    with contextlib.ExitStack() as stack:
+                        for lock_path in (odir / "env-state" / "gate.lock", sc.parent / "gate.lock"):
+                            if lock_path.parent.is_dir():
+                                fcntl.flock(stack.enter_context(open(lock_path, "a")), fcntl.LOCK_EX)
+                        if not stale(f):
+                            kept += 1
+                            continue
+                        f.unlink(missing_ok=True)
+                removed.append(f"{o.key}/shared-cards/{f.name}")
     return {"ok": True, "removed": removed, "kept": kept, "dry_run": dry}
 
 
