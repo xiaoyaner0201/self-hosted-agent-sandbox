@@ -380,6 +380,16 @@ class PnpmStore(unittest.TestCase):
             held = r.stdout.split("held=")[1].split()[0]
             self.assertEqual(held.split(","), ["pnpm-store", "node-global"], r.stdout)
 
+    def test_explicit_node_global_lock_takes_the_store_first(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_dir = pathlib.Path(td) / "env"; env_dir.mkdir()
+            env = dict(os.environ, AGENT_ENV_DIR=str(env_dir), AGENT_ENV_LOCK_WAIT="2")
+            env.pop("AGENT_ENV_HELD", None)
+            r = subprocess.run([sys.executable, str(TOOL), "lock", "node-global", "--", "sh", "-c", "echo held=$AGENT_ENV_HELD"],
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "held=pnpm-store,node-global")
+
     def test_readonly_env_drops_store_and_never_locks(self):
         with tempfile.TemporaryDirectory() as td:
             r, env_dir = self._wrap(td, ["install"], readonly=True)
