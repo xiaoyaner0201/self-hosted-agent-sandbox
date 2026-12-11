@@ -229,6 +229,12 @@ def _load_tool(env_dir: str):
 
 
 class PnpmStore(unittest.TestCase):
+    def test_maven_tails(self):
+        own = agent_env.sandbox_env(card_cache=True)["MAVEN_OPTS"]
+        self.assertIn("-Dmaven.repo.local.tail=/agent/env/m2 ", own)
+        both = agent_env.sandbox_env(card_cache=True, m2_shared_tail="/agent/depcache/m2")["MAVEN_OPTS"]
+        self.assertIn("-Dmaven.repo.local.tail=/agent/env/m2,/agent/depcache/m2 ", both)
+
     def test_store_variable(self):
         self.assertEqual(agent_env.sandbox_env()["pnpm_config_store_dir"], "/agent/env/cache/pnpm-store")
 

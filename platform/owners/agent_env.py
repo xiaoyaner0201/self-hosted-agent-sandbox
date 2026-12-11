@@ -144,14 +144,18 @@ def install_wrapper_hook(card_cache_dir: str, src: pathlib.Path = WRAPPER_HOOK_S
 
 def sandbox_env(env_mount: str = "/agent/env", shared_mount: str = "/agent/shared",
                 shims: str = "/opt/agent-env/shims", card_cache: bool = False,
-                wrapper_hook: bool = False, tool_bins: tuple[str, ...] = ()) -> dict[str, str]:
-    """Environment variables that point every package manager's install prefix and cache into the Agent env."""
+                wrapper_hook: bool = False, tool_bins: tuple[str, ...] = (), m2_shared_tail: str = "") -> dict[str, str]:
+    """Environment variables that point every package manager's install prefix and cache into the Agent env.
+
+    ``m2_shared_tail``: where the caller mounts the host's shared dependency layer (owners/depcache.py), read-only;
+    Maven reads it after the owner's own tail."""
     e = env_mount
     java = {}
     if card_cache:
         # Maven >= 3.9 (maven.repo.local.tail): reads the Agent's tail, writes what it downloads into this card's own local repo.
         java = {
-            "MAVEN_OPTS": (f"-Dmaven.repo.local={CARD_CACHE}/m2 -Dmaven.repo.local.tail={M2_TAIL} "
+            "MAVEN_OPTS": (f"-Dmaven.repo.local={CARD_CACHE}/m2 "
+                           f"-Dmaven.repo.local.tail={','.join(t for t in (M2_TAIL, m2_shared_tail) if t)} "
                            "-Dmaven.repo.local.tail.ignoreAvailability=true"),
             "GRADLE_USER_HOME": f"{CARD_CACHE}/gradle",
             "GRADLE_RO_DEP_CACHE": GRADLE_TAIL,
