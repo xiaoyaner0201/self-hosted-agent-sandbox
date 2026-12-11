@@ -78,6 +78,7 @@ RESTIC_CONFIG = os.environ.get("OWNER_RESTIC_CONFIG", "")
 # owner's HOME and shared area live under <OWNER_SHARED_DATA_ROOT>/owners/<kind>/<id>/ instead of next to env/; the
 # caches inside HOME stay on this host (home_caches in the prepare answer). Empty = everything on this host's disk.
 SHARED_DATA_ROOT = os.environ.get("OWNER_SHARED_DATA_ROOT", "")
+REG_PREFIX = "shared-registration."  # cards/<card>/shared-registration.<id>: one per registration on the shared root
 # Which host registered a run on the shared root (gc retires only its own): OWNER_HOST_ID, else this machine's name
 # (the helper runs with the host network, so that is the node's). Data-root paths are no identity: hosts share defaults.
 HOST_ID = os.environ.get("OWNER_HOST_ID", "") or __import__("socket").gethostname()
@@ -285,14 +286,16 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         if sstate is not None:
             import secrets
             reg_id = secrets.token_hex(8)
-            # the local record first (fsync'd): a published registration always has its withdrawal id here
-            idf = card_dir / "shared-registration"
-            fd = os.open(idf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            # The local record first, durable (file and every directory entry up to the owner dir): a published
+            # registration always has its withdrawal id here. One file per registration, so an earlier one of the
+            # same card keeps its own id until it is withdrawn.
+            fd = os.open(card_dir / f"{REG_PREFIX}{reg_id}", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o644)
             with os.fdopen(fd, "w") as f:
                 f.write(reg_id)
                 f.flush()
                 os.fsync(f.fileno())
-            for d in (card_dir, card_dir.parent):  # the directory entries too (card_dir may be new)
+            for d in (card_dir, card_dir.parent, odir, odir.parent):
                 dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
                     os.fsync(dfd)
@@ -451,7 +454,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
         if left:
             return {"ok": False, "status": "incomplete", "shared_registration_left": left, "registration_id": reg_id,
                     "error": f"the run's registration on the shared root could not be withdrawn: {why}"}
-        shutil.rmtree(odir / "cards" / card, ignore_errors=True)  # kept by the incomplete finish
+        _drop_card_dir(odir, card)  # kept by the incomplete finish; only once no registration of it is left
         return {"ok": True, "unregistered": True}
 
     # 1. the card's extension log (sent by the scheduler, already redacted there; masked again here)
@@ -578,25 +581,30 @@ def op_finish(req: dict, payload: bytes) -> dict:
     # withdraw this run's registration on the shared root (a few tries: the shared filesystem may blink). If it stays,
     # say so: the caller retries just that ({"op": "finish", ..., "unregister_only": true}; the rest of finish is not
     # done again), or this host's gc retires it once it is past its ttl.
-    idf = odir / "cards" / card / "shared-registration"
     try:
-        reg_id = idf.read_text().strip()
+        reg_ids = sorted(p.name[len(REG_PREFIX):] for p in (odir / "cards" / card).iterdir()
+                         if p.name.startswith(REG_PREFIX))
     except FileNotFoundError:
-        reg_id = ""  # this run never registered on a shared root
-    except OSError as exc:  # unreadable now: keep the card dir (and the id) for a retry of finish
+        reg_ids = []  # no card dir: nothing registered
+    except OSError as exc:  # unreadable now: keep the card dir (and the ids) for a retry of finish
         log("shared_registration_id_unreadable", error=str(exc)[:200])
-        return {"ok": False, "status": "incomplete", "error": f"could not read this run's registration id: {exc}"[:300],
+        return {"ok": False, "status": "incomplete", "error": f"could not read this run's registration ids: {exc}"[:300],
                 **done}
-    left, why = _unregister_shared(o, odir, card, reg_id, log) if reg_id else ("", "")
-    if left:  # keep the card dir with its id: a plain retry of finish (or unregister_only) can still withdraw it
-        done.update(shared_registration_left=left, registration_id=reg_id, unregister_error=why)
+    left_all = []
+    for reg_id in reg_ids:  # every registration of this card (normally one)
+        left, why = _unregister_shared(o, odir, card, reg_id, log)
+        if left:
+            left_all.append({"path": left, "registration_id": reg_id, "error": why})
+    if left_all:  # the card dir keeps those ids: a plain retry of finish (or unregister_only) can still withdraw them
+        done.update(shared_registration_left=left_all[0]["path"], registration_id=left_all[0]["registration_id"],
+                    unregister_error=left_all[0]["error"], shared_registrations_left=left_all)
     else:
-        shutil.rmtree(odir / "cards" / card, ignore_errors=True)
+        _drop_card_dir(odir, card)
     done["secs"] = round(time.time() - t0, 2)
     log("finished", total_secs=done["secs"], where="owner_helper")
-    if left:
+    if left_all:
         return {"ok": False, "status": "incomplete", "error": "the run's registration on the shared root could not "
-                "be withdrawn; retry with unregister_only (gc retires it after its ttl)", **done}
+                "be withdrawn; retry finish or unregister_only (gc retires it after its ttl)", **done}
     return {"ok": True, **done}
 
 
@@ -626,19 +634,36 @@ def _unregister_shared(o: owner_mod.Owner, odir: pathlib.Path, card: str, reg_id
                     fcntl.flock(stack.enter_context(os.fdopen(lfd, "a")), fcntl.LOCK_EX)
                 try:
                     fd = os.open(reg, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd) as fh:
+                        cur = json.loads(fh.read() or "{}")
                 except FileNotFoundError:
-                    return "", ""
-                with os.fdopen(fd) as fh:
-                    cur = json.loads(fh.read() or "{}")
-                if cur.get("id") != reg_id:
-                    return "", ""  # replaced by a later prepare of the same card: that one stays
-                reg.unlink()
+                    cur = {}
+                if cur.get("id") == reg_id:
+                    reg.unlink()
+                # gone, or replaced by a later prepare of the same card (that one stays): this id is done
+                (odir / "cards" / card / f"{REG_PREFIX}{reg_id}").unlink(missing_ok=True)
                 return "", ""
         except (OSError, ValueError) as exc:
             why = str(exc)[:200]
             log("shared_card_unregister_error", attempt=i + 1, error=why)
             time.sleep(0.5 * (i + 1))
     return str(reg), why
+
+
+def _drop_card_dir(odir: pathlib.Path, card: str) -> None:
+    """Remove cards/<card> under the local gate lock, unless a registration id is (again) in it: a prepare of the
+    same card may have registered anew meanwhile; its dir and id stay for its own finish."""
+    import fcntl
+    d = odir / "cards" / card
+    lfd = os.open(odir / "env-state" / "gate.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(lfd, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if any(p.name.startswith(REG_PREFIX) for p in d.iterdir()):
+                return
+        except FileNotFoundError:
+            return
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def agent_env_state_dir() -> str:

@@ -654,7 +654,8 @@ class HelperPrepare(unittest.TestCase):
         req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
                "agent_env": True, "home": True}
         oh.op_prepare(req, b"")
-        old_id = (data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd" / "shared-registration").read_text()
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        old_id = next(p.name.split(".", 1)[1] for p in cdir.iterdir() if p.name.startswith("shared-registration."))
         oh.op_prepare(req, b"")  # the same card admitted again: a new registration
         reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
         new_id = json.loads(reg.read_text())["id"]
@@ -664,6 +665,12 @@ class HelperPrepare(unittest.TestCase):
         self.assertTrue(fin["ok"], fin)
         self.assertTrue(reg.exists())  # the newer one stays
         self.assertEqual(json.loads(reg.read_text())["id"], new_id)
+        self.assertTrue((cdir / f"shared-registration.{new_id}").exists())  # and so does its local id / card dir
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")  # its own finish withdraws it
+        self.assertTrue(fin["ok"], fin)
+        self.assertFalse(reg.exists())
+        self.assertFalse(cdir.exists())
 
     def test_unreachable_shared_state_is_not_reported_as_withdrawn(self):
         t, data, shared, oh = self._two_hosts()
@@ -678,7 +685,8 @@ class HelperPrepare(unittest.TestCase):
         self.assertFalse(fin["ok"])
         self.assertEqual(fin["status"], "incomplete")
         self.assertIn("mounted", fin["unregister_error"])
-        self.assertTrue((data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd" / "shared-registration").exists())
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        self.assertTrue(any(p.name.startswith("shared-registration.") for p in cdir.iterdir()))
         shutil.move(str(moved), str(st))  # back: the retry withdraws it
         fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
                             "task": "t1", "unregister_only": True, "registration_id": fin["registration_id"]}, b"")
@@ -691,7 +699,7 @@ class HelperPrepare(unittest.TestCase):
         real_open = os.open
 
         def no_space(p, *a, **kw):
-            if str(p).endswith("shared-registration"):
+            if "shared-registration." in str(p):
                 raise OSError(28, "No space left on device")
             return real_open(p, *a, **kw)
         with mock.patch.object(oh.os, "open", no_space):
@@ -705,22 +713,40 @@ class HelperPrepare(unittest.TestCase):
         t, data, shared, oh = self._two_hosts()
         oh.op_prepare({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
                        "agent_env": True, "home": True}, b"")
-        idf = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd" / "shared-registration"
-        real_read = pathlib.Path.read_text
+        cdir = data / "owners" / "agent" / "dev-a" / "cards" / "c1-abcd"
+        real_iterdir = pathlib.Path.iterdir
 
         def eio(p, *a, **kw):
-            if p == idf:
+            if p == cdir:
                 raise OSError(5, "Input/output error")
-            return real_read(p, *a, **kw)
+            return real_iterdir(p, *a, **kw)
         req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1", "task": "t1"}
-        with mock.patch.object(pathlib.Path, "read_text", eio):
+        with mock.patch.object(pathlib.Path, "iterdir", eio):
             fin = oh.op_finish(req, b"")
         self.assertFalse(fin["ok"])
-        self.assertTrue(idf.exists())
+        self.assertTrue(cdir.exists())
         fin = oh.op_finish(req, b"")  # the retry withdraws it
         self.assertTrue(fin["ok"], fin)
         reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
         self.assertFalse(reg.exists())
+
+    def test_failed_re_registration_keeps_the_earlier_id(self):
+        t, data, shared, oh = self._two_hosts()
+        req = {"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+               "agent_env": True, "home": True}
+        oh.op_prepare(req, b"")
+        reg = agent_env.shared_owner_dir(shared, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "cards" / "c1-abcd"
+        first = json.loads(reg.read_text())["id"]
+        real_fsync = os.fsync
+        with mock.patch.object(oh.os, "fsync", side_effect=OSError(5, "Input/output error")):
+            out = oh.handle(json.dumps({"op": "prepare", **req}).encode())
+        self.assertFalse(out["ok"])
+        self.assertEqual(json.loads(reg.read_text())["id"], first)  # not replaced
+        fin = oh.op_finish({"owner": "agent:dev-a", "card": "c1-abcd", "card_ref": "REF-1", "base_image": "img:1",
+                            "task": "t1"}, b"")
+        self.assertTrue(fin["ok"], fin)
+        self.assertFalse(reg.exists())  # the earlier registration is still withdrawn
+        del real_fsync
 
     def test_gc_never_walks_a_linked_owner_state(self):
         t = pathlib.Path(tempfile.mkdtemp())
