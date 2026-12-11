@@ -430,6 +430,18 @@ class HelperPrepare(unittest.TestCase):
         self.assertIn("agent:dev-a/shared-cards/c1-abcd", g["removed"])
         self.assertFalse((st / "c1-abcd").exists())
         self.assertTrue((st / "c2-other").exists())  # another host's run: its own gc decides
+        # a registration made anew while gc decides (same card, fresh mtime) is kept
+        (st / "c4-abcd").write_text(json.dumps({"t": 0, "host": oh.HOST_ID}))
+        os.utime(st / "c4-abcd", (old, old))
+        real_stale_open = open
+
+        def refresh_on_lock(p, *a, **kw):
+            if str(p).endswith("gate.lock") and (st / "c4-abcd").exists():
+                os.utime(st / "c4-abcd")  # prepare refreshed it just before gc took the locks
+            return real_stale_open(p, *a, **kw)
+        with mock.patch("builtins.open", refresh_on_lock):
+            oh.op_gc({"owner": "agent:dev-a", "active": []}, b"")
+        self.assertTrue((st / "c4-abcd").exists())
         # an active run keeps its registration
         oh.op_prepare({"owner": "agent:dev-a", "card": "c3-abcd", "card_ref": "REF-3", "base_image": "img:1",
                        "agent_env": True, "home": True}, b"")

@@ -619,17 +619,29 @@ def op_gc(req: dict, _payload: bytes) -> dict:
             sdir = None
         sc = sdir / agent_env_state_dir() / "cards" if sdir is not None else None
         if sc is not None and sc.is_dir() and not sc.is_symlink() and not sdir.is_symlink():
-            for f in sc.iterdir():
+            def stale(f: pathlib.Path) -> bool:
                 try:
-                    age = now - f.lstat().st_mtime
-                    mine = json.loads(f.read_text()).get("host") == HOST_ID
+                    return (json.loads(f.read_text()).get("host") == HOST_ID and now - f.lstat().st_mtime >= ttl
+                            and f.name not in active and bool(CARD_RE.match(f.name)))
                 except (OSError, ValueError, AttributeError):
-                    continue
-                if not mine or age < ttl or f.name in active or not CARD_RE.match(f.name):
+                    return False  # unreadable or from an older helper: kept
+            for f in list(sc.iterdir()):
+                if not stale(f):
                     kept += 1
                     continue
                 if not dry:
-                    f.unlink(missing_ok=True)
+                    # under both gate locks, in prepare's order (local, then shared), and checked again: a prepare of
+                    # the same card may have just registered it anew
+                    import contextlib
+                    import fcntl
+                    with contextlib.ExitStack() as stack:
+                        for lock_path in (odir / "env-state" / "gate.lock", sc.parent / "gate.lock"):
+                            if lock_path.parent.is_dir():
+                                fcntl.flock(stack.enter_context(open(lock_path, "a")), fcntl.LOCK_EX)
+                        if not stale(f):
+                            kept += 1
+                            continue
+                        f.unlink(missing_ok=True)
                 removed.append(f"{o.key}/shared-cards/{f.name}")
     return {"ok": True, "removed": removed, "kept": kept, "dry_run": dry}
 
