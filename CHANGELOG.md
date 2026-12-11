@@ -1,5 +1,23 @@
 # Changelog
 
+## platform 0.5.0 (unreleased) — a dependency layer shared across owners; pnpm store
+
+- `owners/depcache.py`: one read-only dependency layer per sandbox host shared by every owner
+  (`<data-root>/_depcache/m2`, root-owned, files 0444). A caller mounts it read-only and lists it as the last Maven
+  tail (`-Dmaven.repo.local.tail=<own tail>,<shared tail>`). `promote_maven` (after a run, in the scheduler) admits a
+  file the run downloaded only when its copy in the layer matches the SHA-1 the site mirror publishes anonymously:
+  a run cannot plant a forged artifact for other owners, and an artifact only an authenticated per-owner route serves
+  (no anonymous checksum) stays in its owner's tail. Never replaces, skips links / SNAPSHOT / resolver bookkeeping;
+  `enforce_quota` evicts version directories oldest-admitted first; `state/stats.jsonl` gets one line per run
+  (downloaded, promoted, refused by reason). The owner id `_depcache` is reserved.
+- `owner_helper.py`: `prepare` with `depcache` answers `depcache_m2`; `finish` with `depcache` promotes and enforces
+  `depcache_quota_bytes`. Unset = unchanged.
+- `agent_env.sandbox_env`: `pnpm_config_store_dir=<env>/cache/pnpm-store`. pnpm otherwise puts its store at the root of
+  the mount that holds the project (the run's own directory), so nothing was ever reused across runs.
+- `agent-env`: pnpm commands that write the store (`install`, `add`, `fetch`, ...) hold the cross-sandbox lease
+  `pnpm-store`. Measured on gVisor: two sandboxes on one hostPath both get an exclusive flock / fcntl lock on the same
+  file, and two runs creating pnpm's SQLite store index at the same moment fail; with the lease they queue.
+
 ## platform 0.4.0 / SDK 0.5.0rc6 — shared data root, Pod placement
 
 An owner's HOME and shared area can live on a filesystem every sandbox host mounts (a network filesystem such as

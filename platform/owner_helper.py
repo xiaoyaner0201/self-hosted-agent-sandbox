@@ -26,7 +26,8 @@ argument is ever handed to a shell. Same rule as the in-card root helper (sys_he
   sys-install   root install in the card's own sandbox (forwarded to the host root helper, which checks the Pod's
                 owner label) + the owner's package list record
   sys-list      the owner's package list and image
-  finish        after the card: ownership back to the sandbox uid, tail merge, image rebuild, store sweeps, links that
+  finish        after the card: ownership back to the sandbox uid, tail merge (+ the host's shared dependency layer
+                when ``depcache`` is set, owners/depcache.py), image rebuild, store sweeps, links that
                 lead out of the owner dir removed (``link_sweep``/``link_keep``), env volume audit/prune/snapshot, cold
                 store, card dirs removed; appends the card's extension log
   gc            card dirs older than the TTL that no running Pod uses
@@ -346,6 +347,12 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         out["wrapper_hook"] = agent_env.install_wrapper_hook(str(cc))
         _chown_tree(cc)
         out["card_cache"] = str(cc)
+        # the host's shared dependency layer (read-only in the card, its last Maven tail); only on request
+        if _flag(req, "depcache"):
+            import depcache
+            dc = depcache.ensure(DATA_ROOT)
+            if dc is not None:
+                out["depcache_m2"] = str(dc)
         # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)
         if home_on:
             home = agent_env.ensure_home(odir, sdir)
@@ -512,6 +519,15 @@ def op_finish(req: dict, payload: bytes) -> dict:
             done["m2_merge"] = m
         except Exception as exc:  # noqa: BLE001
             log("m2_merge_error", error=str(exc)[:300])
+        if _flag(req, "depcache"):
+            import depcache
+            try:
+                d = depcache.promote_maven(DATA_ROOT, cc / "m2", owner=o.key, run=card_ref)
+                q = depcache.enforce_quota(DATA_ROOT, int(_num(req, "depcache_quota_bytes", 20 * 2**30, 0, 2**42)))
+                log("depcache_promote", **d, quota=q)
+                done["depcache"] = {k: d.get(k) for k in ("downloaded", "promoted", "existed", "refused", "reason")}
+            except Exception as exc:  # noqa: BLE001
+                log("depcache_error", error=str(exc)[:300])
         shutil.rmtree(cc, ignore_errors=True)
     if sys_root and base_image:
         import sys_image

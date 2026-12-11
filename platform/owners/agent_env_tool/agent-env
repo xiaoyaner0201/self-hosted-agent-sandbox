@@ -267,11 +267,28 @@ def is_mutating(tool: str, args: list[str]) -> bool:
         # Only global installs touch the shared prefix; project installs live in the card's own directory, and the
         # npm/pnpm caches are content-addressed with atomic renames (safe to share).
         glob = any(a in ("-g", "--global", "--location=global") for a in args)
+        if tool == "pnpm" and not glob:
+            return False  # project installs: see is_store_writer (the store lease, not the prefix lease)
         return glob and bool(words) and words[0] in MUTATING[tool]
     if tool == "uv":
         # uv pip install / uv tool install / uv venv: the first two words carry the verb
         return any(w in MUTATING["uv"] for w in words[:2])
     return bool(words) and words[0] in MUTATING.get(tool, set())
+
+
+# pnpm keeps its content store under the Agent env (pnpm_config_store_dir) with an SQLite index. Neither SQLite's nor
+# pnpm's file locks are seen by another gVisor sandbox (measured: two sandboxes both get an exclusive flock / fcntl lock
+# on the same file), and two runs that first create the store at the same moment fail ("StoreIndex.openDatabase").
+# So every pnpm command that writes the store holds the cross-sandbox lease of that store for its whole run.
+PNPM_STORE_WRITERS = {"install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade", "link",
+                      "ln", "import", "fetch", "rebuild", "rb", "dedupe", "prune", "store", "dlx", "patch-commit"}
+
+
+def is_store_writer(tool: str, args: list[str]) -> bool:
+    if ALIASES.get(tool, tool) != "pnpm":
+        return False
+    words = [a for a in args if not a.startswith("-")]
+    return bool(words) and words[0] in PNPM_STORE_WRITERS
 
 
 def find_real(tool: str) -> str | None:
@@ -320,6 +337,15 @@ def cmd_wrap(tool: str, args: list[str]) -> int:
     if not real:
         sys.stderr.write(f"[agent-env] {tool}: not installed in this sandbox. See `agent-env` for user-space installs.\n")
         return 127
+    if is_store_writer(base, args):
+        if not writable:
+            # read-only Agent env (over quota): the store cannot live there; pnpm's default (next to the project)
+            os.environ.pop("pnpm_config_store_dir", None)
+        elif is_mutating(base, args):
+            with held_or_acquired(LOCK_OF[base]):  # a global install writes the prefix and the store
+                return run_locked("pnpm-store", [real] + args)
+        else:
+            return run_locked("pnpm-store", [real] + args)
     if not writable or not is_mutating(base, args):
         os.execv(real, [real] + args)
     return run_locked(LOCK_OF[base], [real] + args)

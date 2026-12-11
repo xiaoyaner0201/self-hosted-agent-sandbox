@@ -179,6 +179,10 @@ def sandbox_env(env_mount: str = "/agent/env", shared_mount: str = "/agent/share
         "npm_config_fund": "false",
         "npm_config_audit": "false",
         "PNPM_HOME": f"{e}/bin",
+        # pnpm's store, else it lands at the root of whatever mount holds the project (the run's own work dir) and is
+        # never reused. The store keeps an SQLite index; file locks do not work between gVisor sandboxes, so the
+        # agent-env shim serialises pnpm's installing commands with the cross-sandbox lease (``LOCK_OF``).
+        "pnpm_config_store_dir": f"{e}/cache/pnpm-store",
         "GOPATH": f"{e}/go",
         "GOMODCACHE": f"{e}/go/pkg/mod",
         "GOCACHE": f"{e}/cache/go-build",

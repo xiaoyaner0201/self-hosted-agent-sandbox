@@ -1,0 +1,326 @@
+"""A dependency layer shared by every owner on one sandbox host: read-only in sandboxes, written only here.
+
+Each owner already keeps its own Maven tail (``<owner>/m2-tail``, read-only in its sandboxes, filled after each run
+from that run's writable card cache by ``sys_image.merge_m2``). That keeps a second owner from downloading what the
+first one already has only if they are the same owner. This module adds ONE more read-only tail per host, shared by
+all owners:
+
+    <data-root>/_depcache/m2/       Maven repository layout, root-owned, files 0444; sandboxes mount it read-only and
+                                    list it as the LAST tail (own tail first):
+                                    -Dmaven.repo.local.tail=<own tail>,<shared tail>
+    <data-root>/_depcache/state/    never mounted: lock, admission log (stats.jsonl), refusal memo
+
+What may enter: only a file whose content the caller can PROVE independently of the run that downloaded it. The proof
+is the SHA-1 the site's Maven mirror publishes next to the artifact (``<url>.sha1``), fetched by this process, without
+the run's credentials. That rule is also the visibility rule: an artifact the mirror serves anonymously is readable by
+everyone on the site; one that only an authenticated per-owner route serves gets no anonymous checksum and stays in its
+owner's own tail. Nothing a run writes is trusted: the file is copied into the layer under a temporary name, the COPY
+is hashed, and only a matching copy is renamed into place (a run cannot swap the file between check and copy, its
+sandbox is gone by now anyway). Existing files are never replaced. Links, SNAPSHOT versions, resolver bookkeeping,
+oversized files and anything outside ``groupId/artifactId/version/file`` are skipped.
+
+Each call writes one line to state/stats.jsonl: files the run downloaded (fewer = more hits in the owner's tail or the
+shared tail), promoted, refused by reason, layer size. Quota: oldest-admitted version directories are evicted first
+(reads inside gVisor do not update atime on the host, so "least recently used" is not observable here).
+
+Everything here runs in the scheduler (root on the sandbox host), never in a sandbox. Standard library only.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import time
+import urllib.error
+import urllib.request
+
+LAYER_DIR = "_depcache"
+MAVEN = "m2"
+STATE = "state"
+SKIP_SUFFIXES = (".lastUpdated", ".part", ".lock", ".tmp", ".sha1", ".sha256", ".sha512", ".md5", ".asc")
+SKIP_NAMES = ("_remote.repositories", "resolver-status.properties", "maven-metadata.xml")
+MAX_FILE = int(os.environ.get("SANDBOX_DEPCACHE_MAX_FILE", str(512 * 2**20)))
+FETCH_TIMEOUT = float(os.environ.get("SANDBOX_DEPCACHE_FETCH_TIMEOUT", "10"))
+MAX_CHECKS = int(os.environ.get("SANDBOX_DEPCACHE_MAX_CHECKS", "4000"))  # checksum fetches per call (bounded finish)
+
+
+def layer_root(data_root: str | os.PathLike) -> pathlib.Path:
+    return pathlib.Path(data_root) / LAYER_DIR
+
+
+def maven_dir(data_root: str | os.PathLike) -> pathlib.Path:
+    return layer_root(data_root) / MAVEN
+
+
+def _state(data_root) -> pathlib.Path:
+    d = layer_root(data_root) / STATE
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    return d
+
+
+def ensure(data_root: str | os.PathLike) -> pathlib.Path | None:
+    """Create the layer (root-owned, world-readable, not writable by the sandbox uid). Returns the Maven dir to mount
+    read-only, or None when the layer path is a link (never mounted, never written through)."""
+    root = layer_root(data_root)
+    for d in (root, root / MAVEN):
+        if d.is_symlink():
+            return None
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chown(d, 0, 0, follow_symlinks=False)
+        except OSError:
+            pass
+        os.chmod(d, 0o755)
+    _state(data_root)
+    return root / MAVEN
+
+
+def mirror_url(env=None) -> str:
+    """Where checksums come from: the site's Maven mirror (anonymous). Empty = nothing is ever promoted."""
+    e = os.environ if env is None else env
+    return str(e.get("SANDBOX_DEPCACHE_MAVEN_MIRROR") or e.get("SANDBOX_PKG_MAVEN_MIRROR_URL") or "").rstrip("/")
+
+
+def tail_option(own_tail: str, shared_tail: str) -> str:
+    """The value of -Dmaven.repo.local.tail: the owner's own tail first, then the shared one."""
+    return ",".join(t for t in (own_tail, shared_tail) if t)
+
+
+def _linked(p: pathlib.Path, base: pathlib.Path) -> bool:
+    cur = base
+    if cur.is_symlink():
+        return True
+    for part in p.relative_to(base).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _candidates(card_m2: pathlib.Path):
+    """(relative path, absolute path) of plain files under card_m2 that look like released Maven artifacts."""
+    if not card_m2.is_dir() or card_m2.is_symlink():
+        return
+    for root, dirs, files in os.walk(card_m2):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d)) and not d.startswith(".")]
+        rel_root = pathlib.PurePosixPath(os.path.relpath(root, card_m2))
+        for fn in files:
+            rel = rel_root / fn
+            yield rel, pathlib.Path(root) / fn
+
+
+def _reason_to_skip(rel: pathlib.PurePosixPath, src: pathlib.Path) -> str:
+    fn = rel.name
+    if fn.startswith(".") or fn.endswith(SKIP_SUFFIXES) or fn in SKIP_NAMES:
+        return "bookkeeping"
+    parts = rel.parts
+    if len(parts) < 4 or any(p in ("", ".", "..") for p in parts):
+        return "layout"  # groupId path / artifactId / version / file
+    version, artifact = parts[-2], parts[-3]
+    if "SNAPSHOT" in version:
+        return "snapshot"
+    if not fn.startswith(f"{artifact}-{version}"):
+        return "layout"
+    try:
+        st = os.lstat(src)
+    except OSError:
+        return "gone"
+    if not os.path.isfile(src) or os.path.islink(src):
+        return "not_a_file"
+    if st.st_size > MAX_FILE:
+        return "too_large"
+    return ""
+
+
+def _fetch_sha1(url: str) -> str | None:
+    """The mirror's published SHA-1 for url, None when there is none (404, auth required, garbage, timeout)."""
+    req = urllib.request.Request(url + ".sha1", headers={"User-Agent": "sandbox-depcache"})
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:  # noqa: S310 (http(s) mirror from config)
+            body = r.read(256).decode("ascii", "replace").strip()
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    word = body.split()[0].lower() if body else ""
+    return word if len(word) == 40 and all(c in "0123456789abcdef" for c in word) else None
+
+
+def _sha1(path: pathlib.Path) -> str:
+    h = hashlib.sha1()  # noqa: S324 (Maven repository checksum, compared with the mirror's)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: str | None = None,
+                  fetch=None, owner: str = "", run: str = "") -> dict:
+    """After a run: copy the released artifacts its card cache downloaded into the shared tail, each one only if its
+    copy matches the checksum the site mirror publishes. Serialised per host (flock, real kernel). Never raises for
+    a single file; returns counts."""
+    mirror = mirror_url() if mirror is None else mirror.rstrip("/")
+    fetch = fetch or _fetch_sha1
+    # downloaded: released artifacts the run fetched itself (its tails did not have them): fewer = more hits
+    out: dict = {"card_files": 0, "downloaded": 0, "promoted": 0, "existed": 0, "bytes": 0, "refused": {}}
+    dest = ensure(data_root)
+    if dest is None:
+        return {**out, "reason": "layer_is_link"}
+    if not mirror:
+        return {**out, "reason": "no_mirror"}
+    if not card_m2.is_dir() or card_m2.is_symlink():
+        return {**out, "reason": "no_card_cache"}
+    if not mirror.startswith(("http://", "https://")):
+        return {**out, "reason": "bad_mirror"}
+    t0 = time.time()
+    checks = 0
+
+    def refuse(why: str):
+        out["refused"][why] = out["refused"].get(why, 0) + 1
+
+    with _locked(data_root):
+        for rel, src in _candidates(card_m2):
+            out["card_files"] += 1
+            why = _reason_to_skip(rel, src)
+            if why:
+                if why != "bookkeeping":
+                    refuse(why)
+                continue
+            out["downloaded"] += 1
+            if _linked(src, card_m2):
+                refuse("link")
+                continue
+            dst = dest / rel
+            if dst.exists() or dst.is_symlink():
+                out["existed"] += 1
+                continue
+            if checks >= MAX_CHECKS:
+                refuse("check_budget")
+                continue
+            checks += 1
+            want = fetch(f"{mirror}/{rel}")
+            if not want:
+                refuse("no_mirror_checksum")  # private / per-owner / absent from the mirror: stays in the owner's tail
+                continue
+            # parent dirs: created by us, never through a link
+            par = dest
+            bad = False
+            for part in rel.parts[:-1]:
+                par = par / part
+                if par.is_symlink():
+                    bad = True
+                    break
+                if not par.exists():
+                    par.mkdir(mode=0o755)
+            if bad:
+                refuse("link")
+                continue
+            tmp = dst.with_name(f".{dst.name}.in-{os.getpid()}")
+            try:
+                fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as fin, open(tmp, "xb") as fout:
+                    shutil.copyfileobj(fin, fout, 1 << 20)
+                if _sha1(tmp) != want:
+                    refuse("checksum_mismatch")
+                    tmp.unlink(missing_ok=True)
+                    continue
+                os.chmod(tmp, 0o444)
+                os.replace(tmp, dst)
+            except OSError:
+                refuse("io")
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                continue
+            out["promoted"] += 1
+            out["bytes"] += dst.stat().st_size
+            _admitted(data_root, rel)
+    out["secs"] = round(time.time() - t0, 2)
+    _stat_line(data_root, {"ev": "promote", "owner": owner, "run": run, **out})
+    return out
+
+
+@contextlib.contextmanager
+def _locked(data_root):
+    fd = os.open(_state(data_root) / "layer.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _admitted(data_root, rel: pathlib.PurePosixPath) -> None:
+    """Version directory -> first admission time (for quota eviction), appended."""
+    vdir = str(rel.parent)
+    with open(_state(data_root) / "admitted.jsonl", "a") as f:
+        f.write(json.dumps({"t": round(time.time(), 3), "dir": vdir}) + "\n")
+
+
+def _stat_line(data_root, rec: dict) -> None:
+    with open(_state(data_root) / "stats.jsonl", "a") as f:
+        f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **rec}, ensure_ascii=False) + "\n")
+
+
+def du_bytes(p: pathlib.Path) -> int:
+    total = 0
+    for root, dirs, files in os.walk(p):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        for fn in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root, fn)).st_size
+    return total
+
+
+def enforce_quota(data_root: str | os.PathLike, quota_bytes: int, low_water: float = 0.9) -> dict:
+    """Evict whole version directories, oldest admitted first, until the layer is under low_water * quota.
+    A version directory removed while a sandbox reads it: the reader keeps its open files, Maven then falls back to
+    the mirror for what is missing."""
+    dest = maven_dir(data_root)
+    out = {"bytes": 0, "evicted_dirs": 0, "evicted_bytes": 0}
+    if not quota_bytes or not dest.is_dir() or dest.is_symlink():
+        return out
+    with _locked(data_root):
+        used = du_bytes(dest)
+        out["bytes"] = used
+        if used <= quota_bytes:
+            return out
+        order: dict[str, float] = {}
+        log = _state(data_root) / "admitted.jsonl"
+        with contextlib.suppress(OSError):
+            for line in log.read_text().splitlines():
+                with contextlib.suppress(ValueError):
+                    r = json.loads(line)
+                    order.setdefault(r["dir"], r["t"])
+        target = int(quota_bytes * low_water)
+        for vdir, _t in sorted(order.items(), key=lambda kv: kv[1]):
+            if used <= target:
+                break
+            p = dest / vdir
+            if _linked(p, dest) if p.exists() else True:
+                continue
+            n = du_bytes(p)
+            shutil.rmtree(p, ignore_errors=True)
+            used -= n
+            out["evicted_dirs"] += 1
+            out["evicted_bytes"] += n
+        kept = {k: v for k, v in order.items() if (dest / k).is_dir()}
+        tmp = log.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps({"t": t, "dir": d}) + "\n" for d, t in sorted(kept.items(), key=lambda kv: kv[1])))
+        os.replace(tmp, log)
+        out["bytes"] = used
+    _stat_line(data_root, {"ev": "quota", **out})
+    return out
+
+
+def usage(data_root: str | os.PathLike) -> dict:
+    dest = maven_dir(data_root)
+    files = 0
+    if dest.is_dir() and not dest.is_symlink():
+        for _r, dirs, fs in os.walk(dest):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            files += len(fs)
+    return {"files": files, "bytes": du_bytes(dest) if dest.is_dir() else 0}
