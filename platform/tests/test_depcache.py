@@ -363,6 +363,21 @@ class Helper(unittest.TestCase):
         self.assertNotIn("depcache", f)
         self.assertFalse((self.t / "_depcache" / "m2" / "org/x").exists())
 
+    def test_mirror_from_the_caller(self):
+        os.environ.pop("SANDBOX_PKG_MAVEN_MIRROR_URL", None)
+        base = dict(owner="agent:dev-b", card="c3-cccc", card_ref="T-3", base_image="img:1", agent_env=True, depcache=True)
+        r = self._call("prepare", **base)
+        put(pathlib.Path(r["card_cache"]) / "m2", JAR, b"jar-bytes")
+        self.published[f"http://site.invalid/maven2/{JAR}"] = sha1(b"jar-bytes")
+        bad = self._call("finish", owner="agent:dev-b", card="c3-cccc", card_ref="T-3", task="t3", depcache=True,
+                         depcache_mirror="file:///etc")
+        self.assertEqual(bad.get("depcache"), None)  # refused (logged), nothing promoted
+        r = self._call("prepare", **dict(base, card="c4-dddd"))
+        put(pathlib.Path(r["card_cache"]) / "m2", JAR, b"jar-bytes")
+        f = self._call("finish", owner="agent:dev-b", card="c4-dddd", card_ref="T-4", task="t4", depcache=True,
+                       depcache_mirror="http://site.invalid/maven2/")
+        self.assertEqual(f["depcache"]["promoted"], 1, f)
+
 
 if __name__ == "__main__":
     unittest.main()
