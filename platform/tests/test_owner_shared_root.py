@@ -301,6 +301,23 @@ class SharedReset(unittest.TestCase):
         self.assertEqual(rc, 4, rec)
         self.assertFalse((o / "env-state" / "resetting").exists())
 
+    def test_marker_left_behind_is_not_reported_as_success(self):
+        o = self.data / "owners" / "agent" / "dev-a"
+        agent_env.ensure_dirs(o)
+        self._shared_owner("dev-a")
+        shared_marker = agent_env.shared_owner_dir(self.jfs, "owners/agent/dev-a") / agent_env.SHARED_STATE_DIR / "resetting"
+        real_unlink = pathlib.Path.unlink
+
+        def failing_unlink(p, *a, **kw):
+            if p == shared_marker:
+                raise OSError("read-only for a moment")
+            return real_unlink(p, *a, **kw)
+        with mock.patch.object(pathlib.Path, "unlink", failing_unlink), mock.patch.object(self.ar.time, "sleep"):
+            rc, rec = self.ar.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 6, rec)
+        self.assertEqual(rec["markers_left"], [str(shared_marker)])
+        self.assertFalse((o / "env-state" / "resetting").exists())  # the others are still withdrawn
+
     def test_nothing_to_clear_still_voids_the_usage_record(self):
         o = self.data / "owners" / "agent" / "dev-c"
         agent_env.ensure_dirs(o)

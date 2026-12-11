@@ -291,14 +291,33 @@ def _reset_locked(root, agent, agent_root, state, env, shared, cfg_path, rec, by
             rec.update(result="error", error=f"could not publish the reset marker, nothing cleared: {str(exc)[:200]}")
             _audit(root, agent_root, rec)
             return 4, rec
-        return _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, who, fp_before,
-                            pods_fn, settle_secs, force, all_targets, home_only, sdir, sstate)
+        rc, out = _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, who, fp_before,
+                               pods_fn, settle_secs, force, all_targets, home_only, sdir, sstate)
+        left = _withdraw(markers)
+        markers = []
+        if left:  # a marker left behind keeps every prepare of this owner waiting: say so, never report success
+            out.update(result="error", error="reset marker(s) could not be removed; remove them by hand",
+                       markers_left=left)
+            _audit(root, agent_root, out)
+            return 6, out
+        return rc, out
     finally:
-        for m in reversed(markers):
+        _withdraw(markers)  # on an exception: best effort, the exception says what went wrong
+
+
+def _withdraw(markers: list[pathlib.Path], tries: int = 3) -> list[str]:
+    """Remove every published marker (a few tries each, the shared filesystem may blink); the ones left."""
+    left = []
+    for m in reversed(markers):
+        for i in range(tries):
             try:
                 m.unlink(missing_ok=True)
+                break
             except OSError:
-                pass
+                time.sleep(0.5 * (i + 1))
+        else:
+            left.append(str(m))
+    return left
 
 
 def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, who, fp_before,
@@ -320,6 +339,10 @@ def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, w
         _audit(root, agent_root, rec)
         return 3, rec
     # choose again now that no run can be admitted: a run admitted before the marker may have created HOME
+    if sstate is None and (agent_root / agent_env.HOME_DIR / ".git").exists():  # same refusal as before the gate
+        rec.update(result="refused", error="home/ holds a git store; rename that store before resetting the HOME")
+        _audit(root, agent_root, rec)
+        return 3, rec
     targets = {n: d for n, d in all_targets.items() if d.is_dir() and not d.is_symlink()}
     rec["before"] = {n: _tree_stats(d) for n, d in targets.items()}
     if not targets:  # nothing there to clear (e.g. HOME never created, or a planted link the sweep removes)

@@ -194,6 +194,18 @@ class Reset(unittest.TestCase):
         agent_env.write_readonly_marker(h, False, "")
         self.assertFalse((h / ".readonly").exists())
 
+    def test_home_store_appearing_behind_the_gate_is_refused(self):
+        def pods(_a):  # a run admitted before the marker lays out a store named home
+            (self.o / "home" / ".git").mkdir()
+            return []
+        for force in (False, True):
+            rc, rec = agent_reset.reset("dev-a", False, "t", "", str(self.cfg), pods_fn=pods, settle_secs=0,
+                                        home_only=True, force=force)
+            self.assertEqual(rc, 3, rec)
+            self.assertTrue((self.o / "home" / ".gitconfig").is_file())
+            import shutil
+            shutil.rmtree(self.o / "home" / ".git")
+
     def test_legacy_home_store_is_never_cleared(self):
         import shutil
         shutil.rmtree(self.o / "home")
