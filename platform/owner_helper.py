@@ -354,7 +354,11 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         # the host's shared dependency layer (read-only in the card, its last Maven tail); only on request
         if _flag(req, "depcache"):
             import depcache
-            dc = depcache.ensure(DATA_ROOT)
+            try:
+                dc = depcache.ensure(DATA_ROOT)
+            except OSError as exc:  # the layer must be writable by this helper's uid; if not, the run goes without it
+                log("depcache_error", error=str(exc)[:300])
+                dc = None
             if dc is not None:
                 out["depcache_m2"] = str(dc)
         # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)

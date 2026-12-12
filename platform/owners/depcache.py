@@ -75,8 +75,10 @@ def _state(data_root) -> pathlib.Path:
 
 def ensure(data_root: str | os.PathLike) -> pathlib.Path | None:
     """Create the layer (world-readable; owned by root when this runs as root). Sandboxes only ever get it as a
-    read-only mount. Returns the Maven dir, or None when the layer path is a link (never mounted, never written
-    through)."""
+    read-only mount; that mount, not file ownership, is what keeps runs from writing it. The helper creates and
+    writes the layer and its state dir with its own (dropped) uid, so a layer pre-created by another uid must stay
+    writable by it; otherwise this raises OSError and the caller runs without the layer. Returns the Maven dir, or
+    None when the layer path is a link (never mounted, never written through)."""
     root = layer_root(data_root)
     for d in (root, root / MAVEN):
         if d.is_symlink():

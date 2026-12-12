@@ -432,11 +432,15 @@ class Helper(unittest.TestCase):
         self._orig = depcache._fetch_sha1
         depcache._fetch_sha1 = lambda url: self.published.get(url)
         os.environ["SANDBOX_PKG_MAVEN_MIRROR_URL"] = "http://mirror.invalid/m2/"
+        # a mirror set in the caller's environment would win over the stub's URLs
+        self._saved_mirror = os.environ.pop("SANDBOX_DEPCACHE_MAVEN_MIRROR", None)
 
     def tearDown(self):
         depcache._fetch_sha1 = self._orig
         for k in ("OWNER_DATA_ROOT", "SANDBOX_PKG_MAVEN_MIRROR_URL"):
             os.environ.pop(k, None)
+        if self._saved_mirror is not None:
+            os.environ["SANDBOX_DEPCACHE_MAVEN_MIRROR"] = self._saved_mirror
 
     def _call(self, op, **kw):
         return self.h.handle(json.dumps({"op": op, **kw}).encode())
@@ -466,6 +470,15 @@ class Helper(unittest.TestCase):
         f = self._call("finish", owner="agent:dev-a", card="c2-bbbb", card_ref="T-2", task="t2")
         self.assertNotIn("depcache", f)
         self.assertFalse((self.t / "_depcache" / "m2" / "org/x").exists())
+
+    def test_unwritable_layer_does_not_fail_prepare(self):
+        # the layer cannot be created/written by the helper's uid (stand-in: a file where its dir should be):
+        # prepare still succeeds and the run goes without the layer
+        (self.t / "_depcache").write_text("not a dir")
+        base = dict(owner="agent:dev-u", card="c6-ffff", card_ref="T-6", base_image="img:1", agent_env=True)
+        r = self._call("prepare", **base, depcache=True)
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn("depcache_m2", r)
 
     def test_depcache_does_not_touch_the_env_quota(self):
         # finish with depcache and no byte cap: the env volume is still measured against ITS quota (and pruned)
