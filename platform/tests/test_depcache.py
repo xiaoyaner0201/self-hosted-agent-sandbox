@@ -393,7 +393,7 @@ class PnpmStore(unittest.TestCase):
             self.assertFalse(m.is_mutating("pnpm", ["install"]))
             self.assertTrue(m.is_mutating("pnpm", ["add", "-g", "x"]))
 
-    def _wrap(self, td, args, readonly=False, tool="pnpm"):
+    def _wrap(self, td, args, readonly=False, tool="pnpm", store=None):
         env_dir = pathlib.Path(td) / "env"
         env_dir.mkdir()
         if readonly:
@@ -403,9 +403,9 @@ class PnpmStore(unittest.TestCase):
         for t in ("pnpm", "npm"):
             (bindir / t).write_text("#!/bin/sh\necho \"store=$pnpm_config_store_dir held=$AGENT_ENV_HELD $*\"\n")
             (bindir / t).chmod(0o755)
+        store = store or str(env_dir / "cache" / "pnpm-store")
         env = dict(os.environ, AGENT_ENV_DIR=str(env_dir), PATH=f"{bindir}:/usr/bin:/bin",
-                   pnpm_config_store_dir=str(env_dir / "cache" / "pnpm-store"),
-                   npm_config_store_dir=str(env_dir / "cache" / "pnpm-store"), AGENT_ENV_LOCK_WAIT="2")
+                   pnpm_config_store_dir=store, npm_config_store_dir=store, AGENT_ENV_LOCK_WAIT="2")
         env.pop("AGENT_ENV_HELD", None)
         return subprocess.run([sys.executable, str(TOOL), "wrap", tool, "--", *args], env=env, capture_output=True,
                               text=True, timeout=30), env_dir
@@ -455,6 +455,13 @@ class PnpmStore(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("store= held=", r.stdout)
             self.assertFalse((env_dir / ".locks").exists())
+
+    def test_readonly_env_drops_a_store_outside_it_too(self):
+        # read-only volume: the lease cannot be taken, so no store shared by several sandboxes is kept at all
+        with tempfile.TemporaryDirectory() as td:
+            r, _ = self._wrap(td, ["it"], readonly=True, store=str(pathlib.Path(td) / "elsewhere"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("store= held=", r.stdout)
 
     def test_held_store_lease_blocks_a_second_install(self):
         with tempfile.TemporaryDirectory() as td:
