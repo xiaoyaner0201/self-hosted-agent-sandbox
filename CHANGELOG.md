@@ -1,14 +1,50 @@
 # Changelog
 
+## platform 0.5.0 / SDK 0.5.0 — a dependency layer shared across owners; pnpm store
+
+- `owners/depcache.py`: one read-only dependency layer per sandbox host shared by every owner
+  (`<data-root>/_depcache/m2`, files 0444, mounted read-only into sandboxes). A caller mounts it read-only and lists it as the last Maven
+  tail (`-Dmaven.repo.local.tail=<own tail>,<shared tail>`). `promote_maven` (after a run, in the scheduler) admits a
+  file the run downloaded only when its copy in the layer matches the SHA-1 the site mirror publishes anonymously:
+  a run cannot plant a forged artifact for other owners, and an artifact only an authenticated per-owner route serves
+  (no anonymous checksum) stays in its owner's tail. Never replaces, skips links / SNAPSHOT / resolver bookkeeping;
+  `enforce_quota` evicts version directories oldest-admitted first; `state/stats.jsonl` gets one line per run
+  (downloaded, promoted, refused by reason). The owner id `_depcache` is reserved.
+- `depcache.enforce_versions(keep)`: the layer's eviction rule is by version, not by size: keep the newest `keep`
+  versions of every artifact the layer admitted (Maven-like ordering: 1.10 > 1.9, 1.0-RC1 < 1.0, SR8 < SR12), remove
+  older version directories, never through a link, never a directory the layer did not admit. `enforce_quota` stays
+  as an optional hard cap (off by default).
+- `owner_helper.py`: `prepare` with `depcache` answers `depcache_m2`; `finish` with `depcache` promotes, keeps
+  `depcache_keep_versions` (default 3) and applies `depcache_quota_bytes` when set (default 0 = no cap). Unset =
+  unchanged.
+- Per-owner shared area quota: `prepare`/`finish` take `shared_quota_bytes` (default 0 = none, as before).
+  `finish` records the shared area's size in `env-state/shared-usage.json` (with a shared data root: in the owner's
+  shared `.owner-state/`, so a run on another host sees the same record; a full reset removes both); over quota the
+  next `prepare` answers `shared_readonly` (+ reason, also written to `shared/.readonly`) and the caller mounts it
+  read-only. Nothing in shared/ is pruned (none of it is rebuildable).
+- `agent_env.usage_report(owner_root)` / `finish` → `usage`: per-layer bytes and quota the finishers recorded (env,
+  home, shared) plus the owner's Maven/Gradle tails, for a per-owner usage dashboard.
+- `agent_env.sandbox_env`: `pnpm_config_store_dir` and `npm_config_store_dir` = `<env>/cache/pnpm-store` (pnpm 11 reads
+  only the first, pnpm 10 only the second; Agents often install their own pnpm 10). pnpm otherwise puts its store at the root of
+  the mount that holds the project (the run's own directory), so nothing was ever reused across runs.
+- `agent_env.sandbox_env`: `YARN_CACHE_FOLDER` = `<env>/cache/yarn`. yarn 1 otherwise caches in `~/.cache/yarn`, which in
+  a persistent HOME counts against HOME's small quota and is pruned with it (re-downloaded every run).
+- `agent-env`: pnpm commands that write the store (`install`, `add`, `fetch`, ...) hold the cross-sandbox lease
+  `pnpm-store`. Measured on gVisor: two sandboxes on one hostPath both get an exclusive flock / fcntl lock on the same
+  file, and two runs creating pnpm's SQLite store index at the same moment fail; with the lease they queue.
+
 ## platform 0.4.0 / SDK 0.5.0rc6 — shared data root, Pod placement
 
 An owner's HOME and shared area can live on a filesystem every sandbox host mounts (a network filesystem such as
 JuiceFS), so the owner can run on any host and still see them; everything rebuildable stays on the host's own disk.
 
 - `owner_helper.py`: `OWNER_SHARED_DATA_ROOT` (unset = unchanged). `prepare` then answers `home` and `shared` under
-  `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for every `HOME_CACHE_DIRS`
-  entry, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. The caller mounts them over the
-  same paths inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no variable to redirect).
+  `<shared root>/owners/<kind>/<id>/` and `home_caches` ({path inside HOME: host dir}) for the `HOME_CACHE_DIRS`
+  entries, kept on this host under `<owner>/home-cache/` and owned by the sandbox uid. `prepare` does not mount them:
+  the caller mounts each over the same path inside HOME (a bind sub-mount: many tools write `~/.cache/<tool>` with no
+  variable to redirect). An entry whose path inside HOME runs through a link or cannot be created is left out and gets
+  no host-local mount; where that cache then goes depends on the path (a plain directory: the shared HOME; a link: its
+  target; a file in the way: the tool cannot write it).
   `finish` measures the shared HOME; its usage record stays in the local `env-state/`.
 - `owners/agent_env.py`: `ensure_home(owner_root, shared_root=None)`, `ensure_shared`, `home_cache_dirs`,
   `shared_owner_dir`; `home_mount_mode` / `post_home` take the local state root. Never through a planted link.
@@ -26,8 +62,8 @@ JuiceFS), so the owner can run on any host and still see them; everything rebuil
   descriptors opened without following links, so a cache path swapped for a link by a running sandbox is never
   followed (also for the local HOME).
 - `reset` uses the owner's canonical `owners/<kind>/<id>` on the shared root also for an Agent still in the legacy
-  local layout; it succeeds without a snapshot when there is nothing to clear; it refuses to clear a `home/` holding a
-  git store, and `prepare` with `home` refuses a store named `home`.
+  local layout; it succeeds without a snapshot when there is nothing to clear; it refuses to clear a `home/` that is
+  itself a git store (`home/.git`; a repository nested deeper in HOME is cleared with it), and `prepare` with `home` refuses a store named `home`.
 - The links `agent-env repo-config` plants in HOME (`/tmp/.sandbox-repo/settings.xml`, `/tmp/.sandbox-repo/npmrc`)
   are kept by the end-of-run link sweep (exact targets only).
 - `gc` also retires this host's stale run registrations on the shared root (another host's are left to its own gc;

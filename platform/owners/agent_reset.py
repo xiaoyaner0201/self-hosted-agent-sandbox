@@ -353,8 +353,11 @@ def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, w
     if not targets:  # nothing there to clear (e.g. HOME never created, or a planted link the sweep removes)
         # the HOME (and, full reset, env/) is empty from now on: usage recorded before (here or, shared, on another
         # host) is void
-        for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
+        for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json",
+                                                         "shared-usage.json")):
             (state / name).unlink(missing_ok=True)
+        if not home_only and sstate is not None:  # shared/ emptied: every host's view of its usage is void
+            (sstate / agent_env.SHARED_USAGE).unlink(missing_ok=True)
         # the directories are made again by the next prepare (in whatever layout it uses)
         if sdir is not None and "home" in all_targets and not sdir.is_symlink():
             rec["home_generation"] = agent_env.bump_home_generation(sdir)
@@ -387,8 +390,11 @@ def _reset_gated(root, agent, agent_root, state, env, cfg_path, rec, is_agent, w
     if sdir is not None and "home" in targets:
         # every host's HOME usage record now describes a HOME that no longer exists
         rec["home_generation"] = agent_env.bump_home_generation(sdir)
-    for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json")):
+    for name in (("home-usage.json",) if home_only else ("usage.json", "snapshot.json", "home-usage.json",
+                                                         "shared-usage.json")):
         (state / name).unlink(missing_ok=True)
+    if not home_only and sstate is not None:
+        (sstate / agent_env.SHARED_USAGE).unlink(missing_ok=True)
     if not home_only:
         agent_env.ensure_dirs(agent_root)  # recreate env/.locks .log bin with the sandbox uid
     rec["removed_top_entries"] = removed

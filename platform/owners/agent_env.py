@@ -24,12 +24,14 @@ Everything here runs in the scheduler (root in the Runtime container, before / a
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 
 UID = GID = 10000
@@ -144,14 +146,18 @@ def install_wrapper_hook(card_cache_dir: str, src: pathlib.Path = WRAPPER_HOOK_S
 
 def sandbox_env(env_mount: str = "/agent/env", shared_mount: str = "/agent/shared",
                 shims: str = "/opt/agent-env/shims", card_cache: bool = False,
-                wrapper_hook: bool = False, tool_bins: tuple[str, ...] = ()) -> dict[str, str]:
-    """Environment variables that point every package manager's install prefix and cache into the Agent env."""
+                wrapper_hook: bool = False, tool_bins: tuple[str, ...] = (), m2_shared_tail: str = "") -> dict[str, str]:
+    """Environment variables that point every package manager's install prefix and cache into the Agent env.
+
+    ``m2_shared_tail``: where the caller mounts the host's shared dependency layer (owners/depcache.py), read-only;
+    Maven reads it after the owner's own tail."""
     e = env_mount
     java = {}
     if card_cache:
         # Maven >= 3.9 (maven.repo.local.tail): reads the Agent's tail, writes what it downloads into this card's own local repo.
         java = {
-            "MAVEN_OPTS": (f"-Dmaven.repo.local={CARD_CACHE}/m2 -Dmaven.repo.local.tail={M2_TAIL} "
+            "MAVEN_OPTS": (f"-Dmaven.repo.local={CARD_CACHE}/m2 "
+                           f"-Dmaven.repo.local.tail={','.join(t for t in (M2_TAIL, m2_shared_tail) if t)} "
                            "-Dmaven.repo.local.tail.ignoreAvailability=true"),
             "GRADLE_USER_HOME": f"{CARD_CACHE}/gradle",
             "GRADLE_RO_DEP_CACHE": GRADLE_TAIL,
@@ -179,6 +185,17 @@ def sandbox_env(env_mount: str = "/agent/env", shared_mount: str = "/agent/share
         "npm_config_fund": "false",
         "npm_config_audit": "false",
         "PNPM_HOME": f"{e}/bin",
+        # pnpm's store, else it lands at the root of whatever mount holds the project (the run's own work dir) and is
+        # never reused. The store keeps an SQLite index; file locks do not work between gVisor sandboxes, so the
+        # agent-env shim serialises pnpm's installing commands with the cross-sandbox lease (``LOCK_OF``).
+        # pnpm 11 reads pnpm_config_*, pnpm 10 (often installed into npm-global by an Agent) reads npm_config_*:
+        # measured, each ignores the other's name.
+        "pnpm_config_store_dir": f"{e}/cache/pnpm-store",
+        "npm_config_store_dir": f"{e}/cache/pnpm-store",
+        # yarn 1 keeps its cache in ~/.cache/yarn: with a persistent HOME that counts against HOME's small quota
+        # (front-end projects keep several GiB of it) and is pruned with HOME, i.e. downloaded again on every run.
+        # Under the env volume it is a local, rebuildable dependency cache like the others.
+        "YARN_CACHE_FOLDER": f"{e}/cache/yarn",
         "GOPATH": f"{e}/go",
         "GOMODCACHE": f"{e}/go/pkg/mod",
         "GOCACHE": f"{e}/cache/go-build",
@@ -541,6 +558,82 @@ def post_home(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | N
     os.replace(tmp, f)  # a reader sees the previous record or this one, never a half-written file
     res["next_readonly"] = bool(quota_bytes and used > quota_bytes)
     return res
+
+
+SHARED_QUOTA_DEFAULT = 5 * 2**30
+
+
+SHARED_USAGE = "shared-usage.json"
+
+
+def _shared_usage_file(owner_root: pathlib.Path, shared_state_dir: pathlib.Path | None = None) -> pathlib.Path:
+    """Where the shared area's usage is recorded: with a shared data root, in the owner's shared ``.owner-state/``
+    (the area itself is shared by every host, so its record must be too); otherwise in this host's env-state/."""
+    if shared_state_dir is not None:
+        return shared_state_dir / SHARED_USAGE
+    d = owner_root / "env-state"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / SHARED_USAGE
+
+
+def shared_mount_mode(owner_root: pathlib.Path, quota_bytes: int,
+                      shared_state_dir: pathlib.Path | None = None) -> tuple[bool, str]:
+    """(readonly, reason) for the owner's shared area in the next sandbox, from the usage the last finisher recorded
+    (in env-state/ or, with a shared data root, the shared .owner-state/; never mounted, so a run cannot forge it).
+    Nothing in shared/ is rebuildable, so nothing is pruned: over quota the area is mounted read-only until the owner
+    clears it."""
+    try:
+        u = json.loads(_shared_usage_file(owner_root, shared_state_dir).read_text())
+    except (OSError, ValueError):
+        u = {}
+    if quota_bytes and u.get("bytes", 0) > quota_bytes:
+        return True, (f"The shared area is {u['bytes'] / 2**30:.1f} GiB, over its {quota_bytes / 2**30:.1f} GiB quota; "
+                      f"mounted read-only. Remove files you no longer hand between runs, or ask the owner to raise it.")
+    return False, ""
+
+
+def post_shared(owner_root: pathlib.Path, shared: pathlib.Path, quota_bytes: int,
+                shared_state_dir: pathlib.Path | None = None) -> dict:
+    """After the run: measure the shared area and record it for the next ``shared_mount_mode`` (never pruned). With a
+    shared data root the record goes to the shared .owner-state/ (every host decides from it) and is mirrored into this
+    host's env-state/ for ``usage_report``."""
+    used = du_bytes(shared) if shared.is_dir() and not shared.is_symlink() else 0
+    body = json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()})
+    targets = [_shared_usage_file(owner_root)]
+    if shared_state_dir is not None:
+        targets.insert(0, _shared_usage_file(owner_root, shared_state_dir))
+    for f in targets:
+        # exclusively created, random name: writers on two hosts (same pid possible) never share a temp file
+        fd, tmp = tempfile.mkstemp(prefix=f".{f.name}.", suffix=".tmp", dir=f.parent)
+        try:
+            with os.fdopen(fd, "w") as w:
+                w.write(body)
+            os.replace(tmp, f)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    return {"bytes": used, "next_readonly": bool(quota_bytes and used > quota_bytes)}
+
+
+def usage_report(owner_root: pathlib.Path) -> dict:
+    """What the owner's finishers last recorded, per layer, for a dashboard: env (local), home and shared (synced when
+    the host has a shared data root), plus the owner's own Maven/Gradle tails (local, rebuildable). Read only from
+    env-state/ and the tails, never from inside a sandbox's view. Missing layers are omitted."""
+    out: dict = {}
+    st = owner_root / "env-state"
+    for layer, name in (("env", "usage.json"), ("home", "home-usage.json"), ("shared", "shared-usage.json")):
+        try:
+            u = json.loads((st / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(u, dict) and isinstance(u.get("bytes"), int):
+            out[layer] = {"bytes": u["bytes"], "quota": int(u.get("quota") or 0), "t": float(u.get("t") or 0)}
+    for layer, rel in (("m2_tail", "m2-tail"), ("gradle_tail", "gradle-tail")):
+        d = owner_root / rel
+        if d.is_dir() and not d.is_symlink():
+            out[layer] = {"bytes": du_bytes(d)}
+    return out
 
 
 def snapshot_excludes(owner_root: pathlib.Path, shared_root: pathlib.Path | None = None) -> list[str]:
