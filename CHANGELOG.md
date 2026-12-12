@@ -1,6 +1,6 @@
 # Changelog
 
-## platform 0.5.0 (unreleased) — a dependency layer shared across owners; pnpm store
+## platform 0.5.0 / SDK 0.5.0 — a dependency layer shared across owners; pnpm store
 
 - `owners/depcache.py`: one read-only dependency layer per sandbox host shared by every owner
   (`<data-root>/_depcache/m2`, files 0444, mounted read-only into sandboxes). A caller mounts it read-only and lists it as the last Maven
