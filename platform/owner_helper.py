@@ -591,6 +591,17 @@ def op_finish(req: dict, payload: bytes) -> dict:
     envp = odir / "env"
     if envp.is_dir():
         import agent_env
+        # the shared area's record decides whether the next run (on any host) gets it read-only: measured on its
+        # own, so a failure measuring env/ or HOME never leaves it stale, and a failure here is reported
+        try:
+            shared = agent_env.ensure_shared(odir, _shared_dir(o))
+            if shared is not None:
+                ps = agent_env.post_shared(odir, shared, shared_quota, _shared_state_if_there(o))
+                log("agent_shared_post", **ps)
+                done["shared_bytes"] = ps.get("bytes")
+        except Exception as exc:  # noqa: BLE001
+            log("agent_shared_error", error=str(exc)[:300])
+            done["shared_error"] = str(exc)[:300]
         try:
             post = agent_env.post_card(envp, card_started, quota)
             log("agent_env_post", **post)
@@ -601,11 +612,6 @@ def op_finish(req: dict, payload: bytes) -> dict:
                 ph = agent_env.post_home(home, home_quota, odir, agent_env.home_generation(sdir))
                 log("agent_home_post", **ph)
                 done["home_bytes"] = ph.get("bytes")
-            shared = agent_env.ensure_shared(odir, sdir)
-            if shared is not None:
-                ps = agent_env.post_shared(odir, shared, shared_quota, _shared_state_if_there(o))
-                log("agent_shared_post", **ps)
-                done["shared_bytes"] = ps.get("bytes")
             done["usage"] = agent_env.usage_report(odir)
             cfg = _restic_cfg()
             if cfg and agent_env.snapshot_due(envp, snapshot_secs):
