@@ -18,9 +18,10 @@
   `depcache_keep_versions` (default 3) and applies `depcache_quota_bytes` when set (default 0 = no cap). Unset =
   unchanged.
 - Per-owner shared area quota: `prepare`/`finish` take `shared_quota_bytes` (default 0 = none, as before).
-  `finish` records the shared area's size in `env-state/shared-usage.json`; over quota the next `prepare` answers
-  `shared_readonly` (+ reason, also written to `shared/.readonly`) and the caller mounts it read-only. Nothing in
-  shared/ is pruned (none of it is rebuildable).
+  `finish` records the shared area's size in `env-state/shared-usage.json` (with a shared data root: in the owner's
+  shared `.owner-state/`, so a run on another host sees the same record; a full reset removes both); over quota the
+  next `prepare` answers `shared_readonly` (+ reason, also written to `shared/.readonly`) and the caller mounts it
+  read-only. Nothing in shared/ is pruned (none of it is rebuildable).
 - `agent_env.usage_report(owner_root)` / `finish` → `usage`: per-layer bytes and quota the finishers recorded (env,
   home, shared) plus the owner's Maven/Gradle tails, for a per-owner usage dashboard.
 - `agent_env.sandbox_env`: `pnpm_config_store_dir` and `npm_config_store_dir` = `<env>/cache/pnpm-store` (pnpm 11 reads

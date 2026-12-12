@@ -23,7 +23,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 import http.server
 
 PLAT = pathlib.Path(__file__).resolve().parent.parent
@@ -252,6 +254,31 @@ class Layer(unittest.TestCase):
         self.assertEqual(depcache.tail_option("/agent/env/m2", "/agent/depcache/m2"), "/agent/env/m2,/agent/depcache/m2")
         self.assertEqual(depcache.tail_option("/agent/env/m2", ""), "/agent/env/m2")
 
+    def test_undecodable_name_refused_alone_and_nothing_left_staged(self):
+        good = "org/example/lib/1.0/lib-1.0.jar"
+        put(self.card, good, b"good")
+        self.publish(good, b"good")
+        bad = self.card / "org/example/lib/1.0"
+        try:
+            (bad / os.fsdecode(b"lib-1.0-\xff.jar")).write_bytes(b"bad")  # not valid text: quote() raises
+        except OSError:
+            self.skipTest("this filesystem only takes valid UTF-8 names")
+        out = self.promote()
+        self.assertEqual(out["promoted"], 1, out)
+        self.assertEqual(out["refused"].get("bad_name"), 1, out)
+        state = self.data / "_depcache" / "state"
+        self.assertEqual([p.name for p in state.iterdir() if p.name.startswith("in-")], [])
+
+    def test_staged_copies_removed_when_the_commit_fails(self):
+        rel = "org/example/lib/1.0/lib-1.0.jar"
+        put(self.card, rel, b"good")
+        self.publish(rel, b"good")
+        with mock.patch.object(depcache, "_locked", side_effect=OSError("lock")):
+            with self.assertRaises(OSError):
+                self.promote()
+        state = self.data / "_depcache" / "state"
+        self.assertEqual([p.name for p in state.iterdir() if p.name.startswith("in-")], [])
+
     def test_reserved_owner(self):
         with self.assertRaises(ValueError):
             owner_mod.Owner("agent", "_depcache")
@@ -271,6 +298,27 @@ class Fetch(unittest.TestCase):
                     body, code = b"", 401
                 elif self.path == "/m2/junk.jar.sha1":
                     body, code = b"<html>not a checksum</html>", 200
+                elif self.path == "/m2/slowhead.jar.sha1":  # the status line and headers trickle in
+                    try:
+                        for ch in b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n":
+                            self.wfile.write(bytes([ch]))
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+                    return
+                elif self.path == "/m2/slow.jar.sha1":  # one byte every 0.3 s, each wait below the socket timeout
+                    self.send_response(200)
+                    self.send_header("Content-Length", "40")
+                    self.end_headers()
+                    try:
+                        for _ in range(40):
+                            self.wfile.write(b"a")
+                            self.wfile.flush()
+                            time.sleep(0.3)
+                    except OSError:
+                        pass
+                    return
                 else:
                     body, code = b"", 404
                 self.send_response(code)
@@ -295,6 +343,17 @@ class Fetch(unittest.TestCase):
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/junk.jar"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/missing.jar"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/bad name.jar"))  # http.client.InvalidURL: no checksum
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/ok.jar", deadline=time.monotonic() - 1))  # spent
+
+    def test_trickling_mirror_stops_at_the_deadline(self):
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+        t0 = time.monotonic()
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/slow.jar", deadline=t0 + 1.0))
+        self.assertLess(time.monotonic() - t0, 1.5)
+        t0 = time.monotonic()
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/slowhead.jar", deadline=t0 + 1.0))
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertEqual(depcache._fetch_sha1(f"{self.base}/ok.jar", deadline=time.monotonic() + 5), sha1(b"x"))
 
 
 def _load_tool(env_dir: str):
@@ -322,7 +381,7 @@ class PnpmStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             m = _load_tool(td)
             for a in (["install"], ["i", "--frozen-lockfile"], ["add", "x"], ["import"], ["fetch"], ["store", "prune"],
-                      ["add", "-g", "x"]):
+                      ["add", "-g", "x"], ["install-test"], ["it"]):
                 self.assertTrue(m.is_store_writer("pnpm", a), a)
             for a in (["-C", "/w/app", "install"], ["--dir", "app", "i"], ["--filter", "app", "install"],
                       ["--filter=app", "install"], ["-F", "app", "add", "x"], ["-r", "install"]):
@@ -334,7 +393,7 @@ class PnpmStore(unittest.TestCase):
             self.assertFalse(m.is_mutating("pnpm", ["install"]))
             self.assertTrue(m.is_mutating("pnpm", ["add", "-g", "x"]))
 
-    def _wrap(self, td, args, readonly=False, tool="pnpm"):
+    def _wrap(self, td, args, readonly=False, tool="pnpm", store=None):
         env_dir = pathlib.Path(td) / "env"
         env_dir.mkdir()
         if readonly:
@@ -344,9 +403,9 @@ class PnpmStore(unittest.TestCase):
         for t in ("pnpm", "npm"):
             (bindir / t).write_text("#!/bin/sh\necho \"store=$pnpm_config_store_dir held=$AGENT_ENV_HELD $*\"\n")
             (bindir / t).chmod(0o755)
+        store = store or str(env_dir / "cache" / "pnpm-store")
         env = dict(os.environ, AGENT_ENV_DIR=str(env_dir), PATH=f"{bindir}:/usr/bin:/bin",
-                   pnpm_config_store_dir=str(env_dir / "cache" / "pnpm-store"),
-                   npm_config_store_dir=str(env_dir / "cache" / "pnpm-store"), AGENT_ENV_LOCK_WAIT="2")
+                   pnpm_config_store_dir=store, npm_config_store_dir=store, AGENT_ENV_LOCK_WAIT="2")
         env.pop("AGENT_ENV_HELD", None)
         return subprocess.run([sys.executable, str(TOOL), "wrap", tool, "--", *args], env=env, capture_output=True,
                               text=True, timeout=30), env_dir
@@ -396,6 +455,13 @@ class PnpmStore(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("store= held=", r.stdout)
             self.assertFalse((env_dir / ".locks").exists())
+
+    def test_readonly_env_drops_a_store_outside_it_too(self):
+        # read-only volume: the lease cannot be taken, so no store shared by several sandboxes is kept at all
+        with tempfile.TemporaryDirectory() as td:
+            r, _ = self._wrap(td, ["it"], readonly=True, store=str(pathlib.Path(td) / "elsewhere"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("store= held=", r.stdout)
 
     def test_held_store_lease_blocks_a_second_install(self):
         with tempfile.TemporaryDirectory() as td:
