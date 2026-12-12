@@ -1,5 +1,11 @@
 # Changelog
 
+## platform 0.5.1 (unreleased)
+
+- `depcache`: a copy interrupted mid-way (any exception) is removed too, not only the ones already staged.
+- `owner_helper finish`: the shared-area usage is measured in its own step; a failure measuring env/ or HOME no longer
+  leaves it stale, and a failure measuring it is returned as `shared_error`.
+
 ## platform 0.5.0 / SDK 0.5.0 — a dependency layer shared across owners; pnpm store
 
 - `owners/depcache.py`: one read-only dependency layer per sandbox host shared by every owner

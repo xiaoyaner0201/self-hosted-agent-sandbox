@@ -286,6 +286,10 @@ def _stage(card_m2, dest, state, mirror, fetch, out, refuse, staged, t0) -> None
             with contextlib.suppress(OSError):
                 tmp.unlink()
             continue
+        except BaseException:  # interrupted mid-copy: this copy is not in ``staged`` yet, remove it here
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
         staged.append((rel, tmp))
 
 
