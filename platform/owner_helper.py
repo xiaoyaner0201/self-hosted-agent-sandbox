@@ -203,6 +203,17 @@ def _shared_state(o: owner_mod.Owner) -> pathlib.Path | None:
     return st
 
 
+def _shared_state_if_there(o: owner_mod.Owner) -> pathlib.Path | None:
+    """The owner's shared .owner-state/ only if it already exists as a real directory (never created here: an empty
+    mount point of a shared filesystem that is down must stay empty). None otherwise or without a shared root."""
+    sdir = _shared_dir(o)
+    if sdir is None or sdir.is_symlink():
+        return None
+    import agent_env
+    st = sdir / agent_env.SHARED_STATE_DIR
+    return st if st.is_dir() and not st.is_symlink() else None
+
+
 def _chown_tree(root: pathlib.Path) -> None:
     for p in [root, *root.rglob("*")]:
         try:
@@ -333,7 +344,7 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
             log("agent_env_guard", **guard)
         ro, reason = agent_env.mount_mode(env_dir, quota)
         agent_env.write_readonly_marker(env_dir, ro, reason)
-        s_ro, s_reason = agent_env.shared_mount_mode(odir, shared_quota)
+        s_ro, s_reason = agent_env.shared_mount_mode(odir, shared_quota, _shared_state_if_there(o))
         agent_env.write_readonly_marker(shared_dir, s_ro, s_reason)
         out.update(shared_readonly=s_ro, shared_readonly_reason=s_reason)
         out.update(env=str(env_dir), shared=str(shared_dir), env_readonly=ro, env_readonly_reason=reason,
@@ -592,7 +603,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
                 done["home_bytes"] = ph.get("bytes")
             shared = agent_env.ensure_shared(odir, sdir)
             if shared is not None:
-                ps = agent_env.post_shared(odir, shared, shared_quota)
+                ps = agent_env.post_shared(odir, shared, shared_quota, _shared_state_if_there(o))
                 log("agent_shared_post", **ps)
                 done["shared_bytes"] = ps.get("bytes")
             done["usage"] = agent_env.usage_report(odir)
