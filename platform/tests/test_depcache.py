@@ -23,7 +23,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 import http.server
 
 PLAT = pathlib.Path(__file__).resolve().parent.parent
@@ -252,6 +254,31 @@ class Layer(unittest.TestCase):
         self.assertEqual(depcache.tail_option("/agent/env/m2", "/agent/depcache/m2"), "/agent/env/m2,/agent/depcache/m2")
         self.assertEqual(depcache.tail_option("/agent/env/m2", ""), "/agent/env/m2")
 
+    def test_undecodable_name_refused_alone_and_nothing_left_staged(self):
+        good = "org/example/lib/1.0/lib-1.0.jar"
+        put(self.card, good, b"good")
+        self.publish(good, b"good")
+        bad = self.card / "org/example/lib/1.0"
+        try:
+            (bad / os.fsdecode(b"lib-1.0-\xff.jar")).write_bytes(b"bad")  # not valid text: quote() raises
+        except OSError:
+            self.skipTest("this filesystem only takes valid UTF-8 names")
+        out = self.promote()
+        self.assertEqual(out["promoted"], 1, out)
+        self.assertEqual(out["refused"].get("bad_name"), 1, out)
+        state = self.data / "_depcache" / "state"
+        self.assertEqual([p.name for p in state.iterdir() if p.name.startswith("in-")], [])
+
+    def test_staged_copies_removed_when_the_commit_fails(self):
+        rel = "org/example/lib/1.0/lib-1.0.jar"
+        put(self.card, rel, b"good")
+        self.publish(rel, b"good")
+        with mock.patch.object(depcache, "_locked", side_effect=OSError("lock")):
+            with self.assertRaises(OSError):
+                self.promote()
+        state = self.data / "_depcache" / "state"
+        self.assertEqual([p.name for p in state.iterdir() if p.name.startswith("in-")], [])
+
     def test_reserved_owner(self):
         with self.assertRaises(ValueError):
             owner_mod.Owner("agent", "_depcache")
@@ -271,6 +298,18 @@ class Fetch(unittest.TestCase):
                     body, code = b"", 401
                 elif self.path == "/m2/junk.jar.sha1":
                     body, code = b"<html>not a checksum</html>", 200
+                elif self.path == "/m2/slow.jar.sha1":  # one byte every 0.3 s, each wait below the socket timeout
+                    self.send_response(200)
+                    self.send_header("Content-Length", "40")
+                    self.end_headers()
+                    try:
+                        for _ in range(40):
+                            self.wfile.write(b"a")
+                            self.wfile.flush()
+                            time.sleep(0.3)
+                    except OSError:
+                        pass
+                    return
                 else:
                     body, code = b"", 404
                 self.send_response(code)
@@ -295,6 +334,13 @@ class Fetch(unittest.TestCase):
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/junk.jar"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/missing.jar"))
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/bad name.jar"))  # http.client.InvalidURL: no checksum
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/ok.jar", deadline=time.monotonic() - 1))  # spent
+
+    def test_trickling_mirror_stops_at_the_deadline(self):
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+        t0 = time.monotonic()
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/slow.jar", deadline=t0 + 1.0))
+        self.assertLess(time.monotonic() - t0, 3.0)
 
 
 def _load_tool(env_dir: str):
@@ -322,7 +368,7 @@ class PnpmStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             m = _load_tool(td)
             for a in (["install"], ["i", "--frozen-lockfile"], ["add", "x"], ["import"], ["fetch"], ["store", "prune"],
-                      ["add", "-g", "x"]):
+                      ["add", "-g", "x"], ["install-test"], ["it"]):
                 self.assertTrue(m.is_store_writer("pnpm", a), a)
             for a in (["-C", "/w/app", "install"], ["--dir", "app", "i"], ["--filter", "app", "install"],
                       ["--filter=app", "install"], ["-F", "app", "add", "x"], ["-r", "install"]):

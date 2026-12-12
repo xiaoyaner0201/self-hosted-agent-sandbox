@@ -149,16 +149,34 @@ def _reason_to_skip(rel: pathlib.PurePosixPath, src: pathlib.Path) -> str:
     return ""
 
 
-def _fetch_sha1(url: str) -> str | None:
-    """The mirror's published SHA-1 for url, None when there is none (404, auth required, garbage, timeout)."""
+def _fetch_sha1(url: str, deadline: float | None = None) -> str | None:
+    """The mirror's published SHA-1 for url, None when there is none (404, auth required, garbage, timeout).
+    ``deadline`` (time.monotonic()): the whole request, body included, stops there; a mirror that trickles bytes
+    cannot hold the caller past it by more than one socket wait (<= FETCH_TIMEOUT)."""
     req = urllib.request.Request(url + ".sha1", headers={"User-Agent": "sandbox-depcache"})
+    timeout = FETCH_TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:  # noqa: S310 (http(s) mirror from config)
-            body = r.read(256).decode("ascii", "replace").strip()
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (http(s) mirror from config)
+            raw = b""
+            while len(raw) < 256:
+                if deadline is not None and time.monotonic() > deadline:
+                    return None
+                chunk = r.read1(256 - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
+            body = raw.decode("ascii", "replace").strip()
     except Exception:  # noqa: BLE001  any failure for this one URL (incl. http.client.InvalidURL) = no checksum
         return None
     word = body.split()[0].lower() if body else ""
     return word if len(word) == 40 and all(c in "0123456789abcdef" for c in word) else None
+
+
+_FETCH_SHA1 = _fetch_sha1  # the real one (promote_maven passes it the deadline; a replacement gets the URL only)
 
 
 def _sha1(path: pathlib.Path) -> str:
@@ -176,7 +194,10 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
     by MAX_CHECKS and BUDGET_SECS); only the final renames are serialised per host (flock, real kernel). Never raises
     for a single file; returns counts and writes one stats line (except when the layer path is a link)."""
     mirror = mirror_url() if mirror is None else mirror.rstrip("/")
-    fetch = fetch or _fetch_sha1
+    deadline = time.monotonic() + BUDGET_SECS
+    if fetch is None:
+        real = _fetch_sha1
+        fetch = (lambda u: real(u, deadline)) if real is _FETCH_SHA1 else real  # tests may replace the module's fetch
     # downloaded: released artifacts the run fetched itself (its tails did not have them): fewer = more hits
     out: dict = {"card_files": 0, "downloaded": 0, "promoted": 0, "existed": 0, "bytes": 0, "refused": {}}
     dest = ensure(data_root)
@@ -197,7 +218,6 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
         return done("no_card_cache")
     if not mirror.startswith(("http://", "https://")):
         return done("bad_mirror")
-    checks = 0
 
     def refuse(why: str):
         out["refused"][why] = out["refused"].get(why, 0) + 1
@@ -206,6 +226,18 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
     #    fetch the mirror's checksum, copy the file into the never-mounted state dir, hash the COPY.
     staged: list[tuple[pathlib.PurePosixPath, pathlib.Path]] = []
     state = _state(data_root)
+    try:
+        _stage(card_m2, dest, state, mirror, fetch, out, refuse, staged, t0)
+        _commit(data_root, dest, staged, out, refuse)
+    finally:  # whatever happened, nothing staged stays behind in the state dir
+        for _rel, tmp in staged:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+    return done()
+
+
+def _stage(card_m2, dest, state, mirror, fetch, out, refuse, staged, t0) -> None:
+    checks = 0
     for rel, src in _candidates(card_m2):
         out["card_files"] += 1
         why = _reason_to_skip(rel, src)
@@ -227,8 +259,13 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
         if time.time() - t0 > BUDGET_SECS:
             refuse("time_budget")
             continue
+        try:
+            url = f"{mirror}/{urllib.parse.quote(str(rel))}"
+        except UnicodeError:  # a name that is not valid text (a run can create one): never admitted
+            refuse("bad_name")
+            continue
         checks += 1
-        want = fetch(f"{mirror}/{urllib.parse.quote(str(rel))}")
+        want = fetch(url)
         if not want:
             refuse("no_mirror_checksum")  # private / per-owner / absent from the mirror: stays in the owner's tail
             continue
@@ -249,38 +286,34 @@ def promote_maven(data_root: str | os.PathLike, card_m2: pathlib.Path, mirror: s
             continue
         staged.append((rel, tmp))
 
+
+def _commit(data_root, dest, staged, out, refuse) -> None:
     # 2) under the host lock: re-check, create directories (never through a link), record the admission, rename in.
     #    The admission is recorded BEFORE the rename, so a version the layer holds is always one quota can evict.
-    try:
-        with _locked(data_root):
-            for rel, tmp in staged:
-                dst = dest / rel
-                try:
-                    if dst.exists() or dst.is_symlink():
-                        out["existed"] += 1
-                        continue
-                    par = dest
-                    for part in rel.parts[:-1]:
-                        par = par / part
-                        if par.is_symlink():
-                            raise IsADirectoryError("link in the layer")
-                        if not par.exists():
-                            par.mkdir(mode=0o755)
-                    _admitted(data_root, rel)
-                    os.replace(tmp, dst)
-                except IsADirectoryError:
-                    refuse("link")
+    with _locked(data_root):
+        for rel, tmp in staged:
+            dst = dest / rel
+            try:
+                if dst.exists() or dst.is_symlink():
+                    out["existed"] += 1
                     continue
-                except OSError:
-                    refuse("io")
-                    continue
-                out["promoted"] += 1
-                out["bytes"] += dst.stat().st_size
-    finally:
-        for _rel, tmp in staged:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-    return done()
+                par = dest
+                for part in rel.parts[:-1]:
+                    par = par / part
+                    if par.is_symlink():
+                        raise IsADirectoryError("link in the layer")
+                    if not par.exists():
+                        par.mkdir(mode=0o755)
+                _admitted(data_root, rel)
+                os.replace(tmp, dst)
+            except IsADirectoryError:
+                refuse("link")
+                continue
+            except OSError:
+                refuse("io")
+                continue
+            out["promoted"] += 1
+            out["bytes"] += dst.stat().st_size
 
 
 @contextlib.contextmanager

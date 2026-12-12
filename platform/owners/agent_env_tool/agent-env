@@ -281,7 +281,8 @@ def is_mutating(tool: str, args: list[str]) -> bool:
 # on the same file), and two runs that first create the store at the same moment fail ("StoreIndex.openDatabase").
 # So every pnpm command that writes the store holds the cross-sandbox lease of that store for its whole run.
 PNPM_STORE_WRITERS = {"install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade", "link",
-                      "ln", "import", "fetch", "rebuild", "rb", "dedupe", "prune", "store", "dlx", "patch-commit"}
+                      "ln", "import", "fetch", "rebuild", "rb", "dedupe", "prune", "store", "dlx", "patch-commit",
+                      "install-test", "it"}
 
 
 # pnpm options that take the NEXT word as their value (`pnpm -C dir install`, `pnpm --filter app install`)
