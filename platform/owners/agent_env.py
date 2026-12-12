@@ -561,18 +561,27 @@ def post_home(home: pathlib.Path, quota_bytes: int, state_root: pathlib.Path | N
 SHARED_QUOTA_DEFAULT = 5 * 2**30
 
 
-def _shared_usage_file(owner_root: pathlib.Path) -> pathlib.Path:
+SHARED_USAGE = "shared-usage.json"
+
+
+def _shared_usage_file(owner_root: pathlib.Path, shared_state_dir: pathlib.Path | None = None) -> pathlib.Path:
+    """Where the shared area's usage is recorded: with a shared data root, in the owner's shared ``.owner-state/``
+    (the area itself is shared by every host, so its record must be too); otherwise in this host's env-state/."""
+    if shared_state_dir is not None:
+        return shared_state_dir / SHARED_USAGE
     d = owner_root / "env-state"
     d.mkdir(parents=True, exist_ok=True)
-    return d / "shared-usage.json"
+    return d / SHARED_USAGE
 
 
-def shared_mount_mode(owner_root: pathlib.Path, quota_bytes: int) -> tuple[bool, str]:
+def shared_mount_mode(owner_root: pathlib.Path, quota_bytes: int,
+                      shared_state_dir: pathlib.Path | None = None) -> tuple[bool, str]:
     """(readonly, reason) for the owner's shared area in the next sandbox, from the usage the last finisher recorded
-    (in env-state/, never mounted, so a run cannot forge it). Nothing in shared/ is rebuildable, so nothing is pruned:
-    over quota the area is mounted read-only until the owner clears it."""
+    (in env-state/ or, with a shared data root, the shared .owner-state/; never mounted, so a run cannot forge it).
+    Nothing in shared/ is rebuildable, so nothing is pruned: over quota the area is mounted read-only until the owner
+    clears it."""
     try:
-        u = json.loads(_shared_usage_file(owner_root).read_text())
+        u = json.loads(_shared_usage_file(owner_root, shared_state_dir).read_text())
     except (OSError, ValueError):
         u = {}
     if quota_bytes and u.get("bytes", 0) > quota_bytes:
@@ -581,10 +590,20 @@ def shared_mount_mode(owner_root: pathlib.Path, quota_bytes: int) -> tuple[bool,
     return False, ""
 
 
-def post_shared(owner_root: pathlib.Path, shared: pathlib.Path, quota_bytes: int) -> dict:
-    """After the run: measure the shared area and record it for the next ``shared_mount_mode`` (never pruned)."""
+def post_shared(owner_root: pathlib.Path, shared: pathlib.Path, quota_bytes: int,
+                shared_state_dir: pathlib.Path | None = None) -> dict:
+    """After the run: measure the shared area and record it for the next ``shared_mount_mode`` (never pruned). With a
+    shared data root the record goes to the shared .owner-state/ (every host decides from it) and is mirrored into this
+    host's env-state/ for ``usage_report``."""
     used = du_bytes(shared) if shared.is_dir() and not shared.is_symlink() else 0
-    _shared_usage_file(owner_root).write_text(json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()}))
+    body = json.dumps({"bytes": used, "quota": quota_bytes, "t": time.time()})
+    targets = [_shared_usage_file(owner_root)]
+    if shared_state_dir is not None:
+        targets.insert(0, _shared_usage_file(owner_root, shared_state_dir))
+    for f in targets:
+        tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+        tmp.write_text(body)
+        os.replace(tmp, f)
     return {"bytes": used, "next_readonly": bool(quota_bytes and used > quota_bytes)}
 
 
