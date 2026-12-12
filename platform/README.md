@@ -31,6 +31,7 @@ Everything an owner (`owner=<kind>:<id>`, e.g. `agent:dev1`, `temporal:nightly-b
 | `owner.py` | owner keys, directory layout, Pod label `<SANDBOX_LABEL_PREFIX>owner=<kind>.<id>` |
 | `agent_env.py` | persistent environment volume + shared area + optional persistent HOME (`home/`, own quota, caches pruned first, same snapshot); 0.4.0: HOME and shared area optionally on a shared data root every sandbox host mounts (`OWNER_SHARED_DATA_ROOT`), HOME caches on local disk as sub-mounts: guard against shadowing image commands, quota and read-only mode, post-run audit and prune, snapshot schedule, Maven/Gradle settings pointing at the dependency cache, `./gradlew` hook (`wrapper_hook/`) |
 | `sys_image.py` | per-owner system packages: package list (audit trail), layer on the current image or rebuild from the base, pointer + rollback; merge of per-run Maven/Gradle caches into the owner's read-only tails |
+| `depcache.py` | 0.5.0: one dependency layer per sandbox host shared by every owner, read-only in sandboxes (`<data>/_depcache/m2`, the LAST Maven tail after the owner's own). After a run, `promote_maven` copies the released artifacts the run downloaded into it, each only if its copy matches the checksum the site mirror publishes anonymously (`<url>.sha1`), which also keeps per-owner/private artifacts out; quota by admission age; one stats line per run |
 | `cold_store.py` | restic per owner to any S3-compatible store |
 | `owner_git.py` | per-owner git store: one repository of named units per owner and store, single-unit commits (`prepare` and `ensure_repo_locked` hold the per-owner flock, so first runs started together do not race `git init`), sweep of changes that bypassed the commit path, freeze, cross-sandbox O_EXCL lock. What a unit is (name rule, index file, frontmatter keys, growth cap, sub-directories, commit tag, author domain) is the caller's `Layout`, passed in or registered in `SANDBOX_STORE_LAYOUTS` |
 | `link_sweep.py` | after each run: remove the symlinks in the owner dir that lead out of it (relative `..` escapes, absolute targets outside the owner and outside the caller's keep prefixes, `..` through a link); fd-relative walk, never follows, re-checks before unlink, one audit line per sweep. Deny mode for directories that also hold user files (a reused work tree): only links into the caller's denied roots go. Also run after a cold-store restore (`restore_snapshot(link_root=...)`) |
@@ -55,6 +56,8 @@ Everything an owner (`owner=<kind>:<id>`, e.g. `agent:dev1`, `temporal:nightly-b
 | `SYS_*` | | host root helper (sockets, runsc/containerd paths, allowed namespaces, uid) |
 | `OWNER_*` | | owner data helper (data root, root helper socket, admission URL, base image) |
 | `PUBLIC_MCP_UPSTREAMS`, `SANDBOX_REPO_UPSTREAMS` | unset | gateway routes |
+| `SANDBOX_DEPCACHE_MAVEN_MIRROR` | `SANDBOX_PKG_MAVEN_MIRROR_URL` | where `depcache` fetches checksums (anonymous); empty = nothing is promoted |
+| `SANDBOX_DEPCACHE_MAX_FILE`, `_FETCH_TIMEOUT`, `_MAX_CHECKS` | 512 MiB, 10 s, 4000 | per-file cap, checksum fetch timeout, checksum fetches per run |
 
 A deployment may put `owner_helper_compat.py` next to `owner_helper.py` to translate the request names of an older
 caller (`request(req) -> (req, tag)`, `response(res, tag) -> res`).

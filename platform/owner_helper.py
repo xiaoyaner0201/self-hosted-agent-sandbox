@@ -26,7 +26,8 @@ argument is ever handed to a shell. Same rule as the in-card root helper (sys_he
   sys-install   root install in the card's own sandbox (forwarded to the host root helper, which checks the Pod's
                 owner label) + the owner's package list record
   sys-list      the owner's package list and image
-  finish        after the card: ownership back to the sandbox uid, tail merge, image rebuild, store sweeps, links that
+  finish        after the card: ownership back to the sandbox uid, tail merge (+ the host's shared dependency layer
+                when ``depcache`` is set, owners/depcache.py), image rebuild, store sweeps, links that
                 lead out of the owner dir removed (``link_sweep``/``link_keep``), env volume audit/prune/snapshot, cold
                 store, card dirs removed; appends the card's extension log
   gc            card dirs older than the TTL that no running Pod uses
@@ -243,6 +244,7 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
     quota = int(_num(req, "quota_bytes", 20 * 2**30, 0, 2**42))
     home_on = _flag(req, "home")
     home_quota = int(_num(req, "home_quota_bytes", 2 * 2**30, 0, 2**40))
+    shared_quota = int(_num(req, "shared_quota_bytes", 0, 0, 2**42))  # 0 = no quota (callers before 0.5.0)
     guard_mode = req.get("guard", "quarantine")
     if guard_mode not in ("quarantine", "report"):
         raise Bad("bad guard")
@@ -331,6 +333,9 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
             log("agent_env_guard", **guard)
         ro, reason = agent_env.mount_mode(env_dir, quota)
         agent_env.write_readonly_marker(env_dir, ro, reason)
+        s_ro, s_reason = agent_env.shared_mount_mode(odir, shared_quota)
+        agent_env.write_readonly_marker(shared_dir, s_ro, s_reason)
+        out.update(shared_readonly=s_ro, shared_readonly_reason=s_reason)
         out.update(env=str(env_dir), shared=str(shared_dir), env_readonly=ro, env_readonly_reason=reason,
                    m2_tail=str(odir / "m2-tail"), gradle_tail=str(odir / "gradle-tail"),
                    has_jdk=(env_dir / "jdk" / "current" / "bin").is_dir(),
@@ -346,6 +351,16 @@ def op_prepare(req: dict, _payload: bytes) -> dict:
         out["wrapper_hook"] = agent_env.install_wrapper_hook(str(cc))
         _chown_tree(cc)
         out["card_cache"] = str(cc)
+        # the host's shared dependency layer (read-only in the card, its last Maven tail); only on request
+        if _flag(req, "depcache"):
+            import depcache
+            try:
+                dc = depcache.ensure(DATA_ROOT)
+            except OSError as exc:  # the layer must be writable by this helper's uid; if not, the run goes without it
+                log("depcache_error", error=str(exc)[:300])
+                dc = None
+            if dc is not None:
+                out["depcache_m2"] = str(dc)
         # the owner's persistent HOME (only with the env volume: same lifecycle, same reset, same snapshot)
         if home_on:
             home = agent_env.ensure_home(odir, sdir)
@@ -440,6 +455,7 @@ def op_finish(req: dict, payload: bytes) -> dict:
     card_started = _num(req, "card_started", time.time(), 0, 4e9)
     snapshot_secs = int(_num(req, "env_snapshot_secs", 86400, 0, 10**7))
     home_quota = int(_num(req, "home_quota_bytes", 2 * 2**30, 0, 2**40))
+    shared_quota = int(_num(req, "shared_quota_bytes", 0, 0, 2**42))
     redact = req.get("redact") or []
     if not isinstance(redact, list) or not all(isinstance(v, str) for v in redact) or len(redact) > 200:
         raise Bad("bad redact")
@@ -512,6 +528,23 @@ def op_finish(req: dict, payload: bytes) -> dict:
             done["m2_merge"] = m
         except Exception as exc:  # noqa: BLE001
             log("m2_merge_error", error=str(exc)[:300])
+        if _flag(req, "depcache"):
+            import depcache
+            try:
+                mirror = str(req.get("depcache_mirror") or "")
+                if mirror and (len(mirror) > 512 or not mirror.startswith(("http://", "https://"))
+                               or any(ch.isspace() for ch in mirror)):
+                    raise Bad("bad depcache_mirror")
+                # validated before any promotion. Versions are the eviction rule; the byte quota is an optional cap (0 = off)
+                keep = int(_num(req, "depcache_keep_versions", 3, 0, 1000))
+                dc_quota = int(_num(req, "depcache_quota_bytes", 0, 0, 2**42))  # not ``quota`` (the env volume's)
+                d = depcache.promote_maven(DATA_ROOT, cc / "m2", mirror=mirror or None, owner=o.key, run=card_ref)
+                v = depcache.enforce_versions(DATA_ROOT, keep)
+                q = depcache.enforce_quota(DATA_ROOT, dc_quota)
+                log("depcache_promote", **d, versions=v, quota=q)
+                done["depcache"] = {k: d.get(k) for k in ("downloaded", "promoted", "existed", "refused", "reason")}
+            except Exception as exc:  # noqa: BLE001
+                log("depcache_error", error=str(exc)[:300])
         shutil.rmtree(cc, ignore_errors=True)
     if sys_root and base_image:
         import sys_image
@@ -557,6 +590,12 @@ def op_finish(req: dict, payload: bytes) -> dict:
                 ph = agent_env.post_home(home, home_quota, odir, agent_env.home_generation(sdir))
                 log("agent_home_post", **ph)
                 done["home_bytes"] = ph.get("bytes")
+            shared = agent_env.ensure_shared(odir, sdir)
+            if shared is not None:
+                ps = agent_env.post_shared(odir, shared, shared_quota)
+                log("agent_shared_post", **ps)
+                done["shared_bytes"] = ps.get("bytes")
+            done["usage"] = agent_env.usage_report(odir)
             cfg = _restic_cfg()
             if cfg and agent_env.snapshot_due(envp, snapshot_secs):
                 import cold_store

@@ -151,6 +151,19 @@ class Reset(unittest.TestCase):
         self.assertEqual((self.store / "a.md").read_text(), "skill")
         self.assertFalse((self.o / "env-state" / "resetting").exists())
 
+    def test_shared_usage_record_survives_home_only_and_is_voided_by_a_full_reset(self):
+        # over-quota record -> the next run would get shared/ read-only; a full reset empties shared/, so the record
+        # must go too (else the empty area stays read-only until some run finishes); a HOME-only reset keeps it
+        rec = json.dumps({"bytes": 6 * 2**30, "quota": 5 * 2**30, "t": 1.0})
+        (self.o / "env-state" / "shared-usage.json").write_text(rec)
+        rc, _ = agent_reset.reset("dev-a", False, "test", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0,
+                                  home_only=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(agent_env.shared_mount_mode(self.o, 5 * 2**30)[0])
+        rc, _ = agent_reset.reset("dev-a", False, "test", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(agent_env.shared_mount_mode(self.o, 5 * 2**30), (False, ""))
+
     def test_full_reset_clears_home_too(self):
         rc, rec = agent_reset.reset("dev-a", False, "test", "", str(self.cfg), pods_fn=lambda a: [], settle_secs=0)
         self.assertEqual(rc, 0, rec)
@@ -300,6 +313,42 @@ class Helper(unittest.TestCase):
         r = self._call("prepare", **base, home=True, home_quota_bytes=1000)
         self.assertTrue(r["home_readonly"])
         self.assertTrue((home / ".readonly").is_file())
+
+
+    def test_shared_quota_and_usage_report(self):
+        # shared/ has no rebuildable part: over quota the next run gets it read-only (marker inside, decision outside);
+        # no quota requested (older callers) = never read-only. finish reports every layer's usage for a dashboard.
+        base = dict(owner="agent:dev-s", card="c1-ssss", card_ref="T-1", base_image="img:1", agent_env=True)
+        r = self._call("prepare", **base, shared_quota_bytes=1000)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(r["shared_readonly"])
+        shared = pathlib.Path(r["shared"])
+        (shared / "handoff.bin").write_bytes(b"x" * 5000)
+        f = self._call("finish", owner="agent:dev-s", card="c1-ssss", card_ref="T-1", task="t1", shared_quota_bytes=1000)
+        self.assertTrue(f["ok"], f)
+        self.assertGreaterEqual(f["shared_bytes"], 5000)
+        self.assertEqual(sorted(f["usage"]), ["env", "gradle_tail", "m2_tail", "shared"])
+        self.assertEqual(f["usage"]["shared"]["quota"], 1000)
+        r = self._call("prepare", **dict(base, card="c2-ssss"), shared_quota_bytes=1000)
+        self.assertTrue(r["shared_readonly"])
+        self.assertIn("quota", r["shared_readonly_reason"])
+        self.assertTrue((shared / ".readonly").is_file())
+        self.assertTrue((shared / "handoff.bin").is_file())  # never pruned
+        r = self._call("prepare", **dict(base, card="c3-ssss"))  # caller without a shared quota
+        self.assertFalse(r["shared_readonly"])
+        (shared / "handoff.bin").unlink()
+        f = self._call("finish", owner="agent:dev-s", card="c3-ssss", card_ref="T-3", task="t3", shared_quota_bytes=1000)
+        r = self._call("prepare", **dict(base, card="c4-ssss"), shared_quota_bytes=1000)
+        self.assertFalse(r["shared_readonly"])
+        self.assertFalse((shared / ".readonly").exists())
+
+    def test_usage_report_reads_only_recorded_state(self):
+        o = self.t / "owners" / "agent" / "dev-u"
+        (o / "env-state").mkdir(parents=True)
+        (o / "env-state" / "usage.json").write_text(json.dumps({"bytes": 7, "quota": 20, "t": 1.0}))
+        (o / "env-state" / "home-usage.json").write_text("not json")
+        rep = agent_env.usage_report(o)
+        self.assertEqual(rep, {"env": {"bytes": 7, "quota": 20, "t": 1.0}})
 
 
 class RepoConfig(unittest.TestCase):

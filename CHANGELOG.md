@@ -1,5 +1,37 @@
 # Changelog
 
+## platform 0.5.0 (unreleased) — a dependency layer shared across owners; pnpm store
+
+- `owners/depcache.py`: one read-only dependency layer per sandbox host shared by every owner
+  (`<data-root>/_depcache/m2`, files 0444, mounted read-only into sandboxes). A caller mounts it read-only and lists it as the last Maven
+  tail (`-Dmaven.repo.local.tail=<own tail>,<shared tail>`). `promote_maven` (after a run, in the scheduler) admits a
+  file the run downloaded only when its copy in the layer matches the SHA-1 the site mirror publishes anonymously:
+  a run cannot plant a forged artifact for other owners, and an artifact only an authenticated per-owner route serves
+  (no anonymous checksum) stays in its owner's tail. Never replaces, skips links / SNAPSHOT / resolver bookkeeping;
+  `enforce_quota` evicts version directories oldest-admitted first; `state/stats.jsonl` gets one line per run
+  (downloaded, promoted, refused by reason). The owner id `_depcache` is reserved.
+- `depcache.enforce_versions(keep)`: the layer's eviction rule is by version, not by size: keep the newest `keep`
+  versions of every artifact the layer admitted (Maven-like ordering: 1.10 > 1.9, 1.0-RC1 < 1.0, SR8 < SR12), remove
+  older version directories, never through a link, never a directory the layer did not admit. `enforce_quota` stays
+  as an optional hard cap (off by default).
+- `owner_helper.py`: `prepare` with `depcache` answers `depcache_m2`; `finish` with `depcache` promotes, keeps
+  `depcache_keep_versions` (default 3) and applies `depcache_quota_bytes` when set (default 0 = no cap). Unset =
+  unchanged.
+- Per-owner shared area quota: `prepare`/`finish` take `shared_quota_bytes` (default 0 = none, as before).
+  `finish` records the shared area's size in `env-state/shared-usage.json`; over quota the next `prepare` answers
+  `shared_readonly` (+ reason, also written to `shared/.readonly`) and the caller mounts it read-only. Nothing in
+  shared/ is pruned (none of it is rebuildable).
+- `agent_env.usage_report(owner_root)` / `finish` → `usage`: per-layer bytes and quota the finishers recorded (env,
+  home, shared) plus the owner's Maven/Gradle tails, for a per-owner usage dashboard.
+- `agent_env.sandbox_env`: `pnpm_config_store_dir` and `npm_config_store_dir` = `<env>/cache/pnpm-store` (pnpm 11 reads
+  only the first, pnpm 10 only the second; Agents often install their own pnpm 10). pnpm otherwise puts its store at the root of
+  the mount that holds the project (the run's own directory), so nothing was ever reused across runs.
+- `agent_env.sandbox_env`: `YARN_CACHE_FOLDER` = `<env>/cache/yarn`. yarn 1 otherwise caches in `~/.cache/yarn`, which in
+  a persistent HOME counts against HOME's small quota and is pruned with it (re-downloaded every run).
+- `agent-env`: pnpm commands that write the store (`install`, `add`, `fetch`, ...) hold the cross-sandbox lease
+  `pnpm-store`. Measured on gVisor: two sandboxes on one hostPath both get an exclusive flock / fcntl lock on the same
+  file, and two runs creating pnpm's SQLite store index at the same moment fail; with the lease they queue.
+
 ## platform 0.4.0 / SDK 0.5.0rc6 — shared data root, Pod placement
 
 An owner's HOME and shared area can live on a filesystem every sandbox host mounts (a network filesystem such as

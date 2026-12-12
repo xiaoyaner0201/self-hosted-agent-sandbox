@@ -30,7 +30,7 @@ AGENT = "agent"
 KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,11}$")
 ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,48}[A-Za-z0-9])?$")
 # Top-level names under <agent-data> that are not legacy Agent dirs.
-RESERVED = frozenset({OWNERS_DIR, "_audit", "_secrets", "_trash"})
+RESERVED = frozenset({OWNERS_DIR, "_audit", "_secrets", "_trash", "_depcache"})
 
 
 @dataclass(frozen=True)
