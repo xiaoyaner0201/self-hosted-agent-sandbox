@@ -545,11 +545,11 @@ class HelperPrepare(unittest.TestCase):
         for d in (a, b, shared):
             d.mkdir()
         req = {"owner": "agent:dev-a", "card_ref": "REF-1", "base_image": "img:1", "agent_env": True,
-               "shared_quota_bytes": 1000}
+               "shared_quota_bytes": 2**20}
         oa = self._helper(a, str(shared))
         out = oa.op_prepare(dict(req, card="c1-abcd"), b"")
         self.assertTrue(out["ok"], out)
-        (pathlib.Path(out["shared"]) / "big").write_bytes(b"x" * 5000)
+        (pathlib.Path(out["shared"]) / "big").write_bytes(b"x" * 3 * 2**20)
         fin = oa.op_finish(dict(req, card="c1-abcd", task="t1"), b"")
         self.assertTrue(fin.get("ok"), fin)
         ob = self._helper(b, str(shared))

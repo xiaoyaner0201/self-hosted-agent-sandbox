@@ -24,12 +24,14 @@ Everything here runs in the scheduler (root in the Runtime container, before / a
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 
 UID = GID = 10000
@@ -601,9 +603,16 @@ def post_shared(owner_root: pathlib.Path, shared: pathlib.Path, quota_bytes: int
     if shared_state_dir is not None:
         targets.insert(0, _shared_usage_file(owner_root, shared_state_dir))
     for f in targets:
-        tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
-        tmp.write_text(body)
-        os.replace(tmp, f)
+        # exclusively created, random name: writers on two hosts (same pid possible) never share a temp file
+        fd, tmp = tempfile.mkstemp(prefix=f".{f.name}.", suffix=".tmp", dir=f.parent)
+        try:
+            with os.fdopen(fd, "w") as w:
+                w.write(body)
+            os.replace(tmp, f)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
     return {"bytes": used, "next_readonly": bool(quota_bytes and used > quota_bytes)}
 
 

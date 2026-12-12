@@ -41,6 +41,7 @@ import os
 import pathlib
 import re
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -149,31 +150,32 @@ def _reason_to_skip(rel: pathlib.PurePosixPath, src: pathlib.Path) -> str:
     return ""
 
 
-def _fetch_sha1(url: str, deadline: float | None = None) -> str | None:
-    """The mirror's published SHA-1 for url, None when there is none (404, auth required, garbage, timeout).
-    ``deadline`` (time.monotonic()): the whole request, body included, stops there; a mirror that trickles bytes
-    cannot hold the caller past it by more than one socket wait (<= FETCH_TIMEOUT)."""
+def _fetch_once(url: str, timeout: float) -> str | None:
     req = urllib.request.Request(url + ".sha1", headers={"User-Agent": "sandbox-depcache"})
-    timeout = FETCH_TIMEOUT
-    if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic())
-        if timeout <= 0:
-            return None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (http(s) mirror from config)
-            raw = b""
-            while len(raw) < 256:
-                if deadline is not None and time.monotonic() > deadline:
-                    return None
-                chunk = r.read1(256 - len(raw))
-                if not chunk:
-                    break
-                raw += chunk
-            body = raw.decode("ascii", "replace").strip()
+            body = r.read(256).decode("ascii", "replace").strip()
     except Exception:  # noqa: BLE001  any failure for this one URL (incl. http.client.InvalidURL) = no checksum
         return None
     word = body.split()[0].lower() if body else ""
     return word if len(word) == 40 and all(c in "0123456789abcdef" for c in word) else None
+
+
+def _fetch_sha1(url: str, deadline: float | None = None) -> str | None:
+    """The mirror's published SHA-1 for url, None when there is none (404, auth required, garbage, timeout).
+    ``deadline`` (time.monotonic()) bounds the whole request: connect, headers, chunk framing and body. The request
+    runs in a daemon thread and is abandoned at the deadline (a mirror that trickles bytes keeps only that thread,
+    and the caller sends no further request once the phase budget is spent)."""
+    if deadline is None:
+        return _fetch_once(url, FETCH_TIMEOUT)
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+    box: list = []
+    t = threading.Thread(target=lambda: box.append(_fetch_once(url, min(FETCH_TIMEOUT, left))), daemon=True)
+    t.start()
+    t.join(left)
+    return box[0] if box else None
 
 
 _FETCH_SHA1 = _fetch_sha1  # the real one (promote_maven passes it the deadline; a replacement gets the URL only)

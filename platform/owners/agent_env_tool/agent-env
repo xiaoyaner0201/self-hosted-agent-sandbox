@@ -306,6 +306,12 @@ def pnpm_command(args: list[str]) -> str:
     return ""
 
 
+def inside_env(path: str) -> bool:
+    root = os.path.realpath(ENV)
+    p = os.path.realpath(path)
+    return p == root or p.startswith(root + os.sep)
+
+
 def is_store_writer(tool: str, args: list[str]) -> bool:
     if ALIASES.get(tool, tool) != "pnpm":
         return False
@@ -360,9 +366,12 @@ def cmd_wrap(tool: str, args: list[str]) -> int:
         return 127
     if is_store_writer(base, args):
         if not writable:
-            # read-only Agent env (over quota): the store cannot live there; pnpm's default (next to the project)
-            os.environ.pop("pnpm_config_store_dir", None)
-            os.environ.pop("npm_config_store_dir", None)
+            # read-only Agent env (over quota): a store inside it cannot be written; pnpm's default (next to the
+            # project) instead. A store the caller set elsewhere stays.
+            for var in ("pnpm_config_store_dir", "npm_config_store_dir"):
+                v = os.environ.get(var)
+                if v and inside_env(v):
+                    os.environ.pop(var, None)
         elif is_mutating(base, args):
             # a global install writes the prefix and the store. Order: store first, then the prefix, the same order a
             # project install's lifecycle script that runs `pnpm add -g` gets them in (it borrows the store): a

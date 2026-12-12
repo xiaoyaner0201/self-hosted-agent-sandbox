@@ -298,6 +298,15 @@ class Fetch(unittest.TestCase):
                     body, code = b"", 401
                 elif self.path == "/m2/junk.jar.sha1":
                     body, code = b"<html>not a checksum</html>", 200
+                elif self.path == "/m2/slowhead.jar.sha1":  # the status line and headers trickle in
+                    try:
+                        for ch in b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n":
+                            self.wfile.write(bytes([ch]))
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+                    return
                 elif self.path == "/m2/slow.jar.sha1":  # one byte every 0.3 s, each wait below the socket timeout
                     self.send_response(200)
                     self.send_header("Content-Length", "40")
@@ -340,7 +349,11 @@ class Fetch(unittest.TestCase):
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
         t0 = time.monotonic()
         self.assertIsNone(depcache._fetch_sha1(f"{self.base}/slow.jar", deadline=t0 + 1.0))
-        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        t0 = time.monotonic()
+        self.assertIsNone(depcache._fetch_sha1(f"{self.base}/slowhead.jar", deadline=t0 + 1.0))
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertEqual(depcache._fetch_sha1(f"{self.base}/ok.jar", deadline=time.monotonic() + 5), sha1(b"x"))
 
 
 def _load_tool(env_dir: str):
