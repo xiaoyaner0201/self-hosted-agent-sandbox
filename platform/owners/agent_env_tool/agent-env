@@ -360,9 +360,10 @@ def cmd_wrap(tool: str, args: list[str]) -> int:
         return 127
     if is_store_writer(base, args):
         if not writable:
-            # read-only Agent env (over quota): no shared store at all, pnpm's default (next to the project). Any
-            # store dir is dropped on purpose, wherever it points: one outside the volume would be written by
-            # several sandboxes without the lease (which lives in the read-only volume).
+            # read-only Agent env (over quota): pnpm's default store (next to the project). Both store variables
+            # are dropped on purpose, wherever they point: one outside the volume would be written by several
+            # sandboxes without the lease (which lives in the read-only volume). A `--store-dir` the command itself
+            # passes is left alone (the caller's explicit choice, not this wrapper's).
             os.environ.pop("pnpm_config_store_dir", None)
             os.environ.pop("npm_config_store_dir", None)
         elif is_mutating(base, args):
